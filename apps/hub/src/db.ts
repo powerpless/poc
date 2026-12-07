@@ -126,4 +126,8 @@ function migrate(db: DatabaseSync) {
   add('agents', 'instructions', "TEXT NOT NULL DEFAULT ''");
   add('agents', 'default_role', 'TEXT');
   db.exec('UPDATE agents SET default_role = role WHERE default_role IS NULL');
+  // Project types: existing projects become 'development' through the column default.
+  add('projects', 'kind', "TEXT NOT NULL DEFAULT 'development'");
+  // Files the executor reported as a task's result (JSON array of paths relative to the project dir).
+  add('tasks', 'deliverables', "TEXT NOT NULL DEFAULT '[]'");
 }

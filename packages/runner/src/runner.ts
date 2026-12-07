@@ -19,6 +19,8 @@ import {
 import { buildEnv, checkStatus, login, logout, testConnection, type Streamed } from './providers.ts';
 import { buildInvocation } from './agents.ts';
 import { MediaMcpHost } from './media-mcp.ts';
+import { ensureWorkdir } from './workdir.ts';
+import { existsSync } from 'node:fs';
 import {
   authorEnv,
   autoCommit,
@@ -250,6 +252,16 @@ export class Runner {
   private async prepare(projectId: string) {
     try {
       const p = await this.project(projectId);
+      if (p.kind === 'production') {
+        const dir = await this.workdirFor(p);
+        const git = existsSync(join(dir, '.git'));
+        await this.systemMessage(
+          projectId,
+          `Рабочая папка проекта готова: ${dir}\nGit: ${git ? 'да (репозиторий найден)' : 'нет — агенты могут работать без него'}`,
+          HUMAN,
+        );
+        return;
+      }
       if (p.repoPath && !p.repoUrl) return;
       await this.repoFor(p, (await this.settings()).git);
     } catch (e) {
@@ -278,6 +290,27 @@ export class Runner {
     }
   }
 
+  /**
+   * Production: the project's shared working directory. Created in <workspace>/projects/ when no path
+   * was given; an explicit path is created if missing. Always checked for isolation from other projects.
+   */
+  private workdirFor(p: Project): Promise<string> {
+    return this.withRepoLock(p.id, async () => {
+      Object.assign(p, await this.project(p.id));
+      const others = ((await this.api('GET', '/api/projects')) as Project[]).filter((x) => x.id !== p.id && x.repoPath).map((x) => x.repoPath);
+      const check = { workspace: this.opts.workspace, otherProjectDirs: others };
+      if (!p.repoPath) {
+        const slug = p.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project';
+        const dir = ensureWorkdir(join(this.opts.workspace, 'projects', `${slug}-${p.id}`), check);
+        await this.api('PATCH', `/api/projects/${p.id}`, { repoPath: dir });
+        p.repoPath = dir;
+        this.log(`created workdir ${dir}`);
+        return dir;
+      }
+      return ensureWorkdir(p.repoPath, check);
+    });
+  }
+
   private worktreePath(p: Project, agent: string) {
     return join(this.opts.workspace, 'worktrees', p.id, agent);
   }
@@ -301,22 +334,30 @@ export class Runner {
     let mediaSession: { token: string; close: () => void } | null = null;
     try {
       if (!providerSettings.enabled) throw new Error(`Провайдер ${agent.provider} отключён в настройках`);
-      const repo = await this.repoFor(p, settings.git);
+      const production = p.kind === 'production';
       const notes: string[] = [];
-      if (p.repoUrl) {
-        // Pick up commits pushed to the remote by humans or CI since the last turn.
-        const pulled = await this.withRepoLock(p.id, () => pullBase(repo, p.baseBranch, settings.git));
-        if (!pulled.ok) {
-          notes.push(`Could not update ${p.baseBranch} from origin: ${pulled.out}`);
-          await logChunk(`⚠ origin: ${pulled.out}`);
-        } else if (pulled.out.startsWith('получено')) {
-          await logChunk(`⬇ origin: ${pulled.out}`);
+      let repo: string;
+      let cwd: string;
+      if (production) {
+        // One shared directory for the whole team; access level comes from the CLI sandbox/permissions per role.
+        repo = cwd = await this.workdirFor(p);
+      } else {
+        repo = await this.repoFor(p, settings.git);
+        if (p.repoUrl) {
+          // Pick up commits pushed to the remote by humans or CI since the last turn.
+          const pulled = await this.withRepoLock(p.id, () => pullBase(repo, p.baseBranch, settings.git));
+          if (!pulled.ok) {
+            notes.push(`Could not update ${p.baseBranch} from origin: ${pulled.out}`);
+            await logChunk(`⚠ origin: ${pulled.out}`);
+          } else if (pulled.out.startsWith('получено')) {
+            await logChunk(`⬇ origin: ${pulled.out}`);
+          }
         }
+        cwd = this.worktreePath(p, agentName);
+        await ensureWorktree(repo, cwd, agentBranch(agentName), p.baseBranch);
+        const conflict = await syncWithBase(cwd, p.baseBranch);
+        if (conflict) notes.push(conflict);
       }
-      const cwd = this.worktreePath(p, agentName);
-      await ensureWorktree(repo, cwd, agentBranch(agentName), p.baseBranch);
-      const conflict = await syncWithBase(cwd, p.baseBranch);
-      if (conflict) notes.push(conflict);
 
       const el = settings.elevenlabs;
       const audioAvailable = el.enabled && !!el.apiKey;
@@ -347,7 +388,8 @@ export class Runner {
         agent,
         team,
         cwd,
-        repoGitDir: join(repo, '.git'),
+        repoGitDir: production ? '' : join(repo, '.git'),
+        workdirIsGit: production ? existsSync(join(cwd, '.git')) : undefined,
         mcpUrl: (this.opts.mcpUrl ?? this.opts.hubUrl).replace(/\/$/, '') + '/mcp',
         reasons,
         notes,
@@ -360,10 +402,11 @@ export class Runner {
       this.gitIdentity = authorEnv(settings.git);
       setAuthor(settings.git.authorName, settings.git.authorEmail);
       this.log(`▶ ${agentName}@${p.name}: ${reasons.join('; ')}`);
-      await logChunk(`▶ ${inv.command} (${p.autonomy}) in ${cwd}${mediaSession ? ' · 🔊 ElevenLabs' : ''}`);
+      await logChunk(`▶ ${inv.command} (${p.autonomy}, ${production ? 'production' : 'development'}) in ${cwd}${mediaSession ? ' · 🔊 ElevenLabs' : ''}`);
       const code = await this.exec(inv, cwd, logChunk);
       if (code !== 0) status = 'error';
-      if (agent.role === 'executor' && (await autoCommit(cwd, 'WIP: auto-commit by agent-hub after turn'))) {
+      // Production: git is optional, the runner never commits on the team's behalf.
+      if (!production && agent.role === 'executor' && (await autoCommit(cwd, 'WIP: auto-commit by agent-hub after turn'))) {
         await logChunk('• runner auto-committed leftover changes');
       }
       this.log(`■ ${agentName}@${p.name} exited ${code}`);
@@ -486,6 +529,7 @@ export class Runner {
 
   private async merge(projectId: string, taskId: string, branch: string) {
     const p = await this.project(projectId);
+    if (p.kind === 'production') return; // production tasks are accepted by the hub without git
     const state = await this.api('GET', `/api/projects/${projectId}`);
     const task = state.tasks.find((t: any) => t.id === taskId);
     const g = (await this.settings()).git;

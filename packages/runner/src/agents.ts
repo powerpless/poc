@@ -27,6 +27,8 @@ export interface InvocationInput {
   media?: { url: string; token: string; voice: string; maxChars: number; ext: string };
   /** Audio generation is configured for the project (lets the architect plan audio tasks). */
   audioAvailable?: boolean;
+  /** production: whether the shared working directory is a git repository. */
+  workdirIsGit?: boolean;
 }
 
 const TOKEN_ENV = 'AGENT_HUB_TOKEN';
@@ -63,11 +65,15 @@ function codex(i: InvocationInput, prompt: string): Invocation {
   return { command: 'codex', args, env: { ...conn.env, ...env }, unset: conn.unset, stdin: prompt, summarize: summarizeCodex };
 }
 
+/**
+ * Codex sandbox per role. Writes are confined to the working directory (-C); the architect is read-only.
+ * development: worktree metadata lives in the main repo's .git, so the executor also needs it writable to commit.
+ * production: the shared directory is the only writable root (gitDir is empty).
+ */
 function codexSandbox(autonomy: Autonomy, role: Role, gitDir: string): string[] {
   if (autonomy === 'bypass') return ['--dangerously-bypass-approvals-and-sandbox'];
-  // Worktree metadata lives in the main repo's .git, so writers need it to commit.
   if (role === 'architect') return ['-s', 'read-only'];
-  return ['-s', 'workspace-write', '--add-dir', gitDir];
+  return gitDir ? ['-s', 'workspace-write', '--add-dir', gitDir] : ['-s', 'workspace-write'];
 }
 
 function summarizeCodex(line: string): string | null {
@@ -112,20 +118,22 @@ function claude(i: InvocationInput, prompt: string): Invocation {
     env.MCP_TOOL_TIMEOUT = String(MEDIA_TOOL_TIMEOUT_SEC * 1000);
   }
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--mcp-config', JSON.stringify({ mcpServers: servers }), '--strict-mcp-config'];
-  args.push(...claudePermissions(i.project.autonomy, i.agent.role, i.media ? ['mcp__hub', 'mcp__media'] : ['mcp__hub']));
+  args.push(...claudePermissions(i.project.autonomy, i.agent.role, i.media ? ['mcp__hub', 'mcp__media'] : ['mcp__hub'], i.project.kind === 'production'));
   const conn = claudeConnection(i.settings, i.agent.model);
   args.push(...conn.args);
   return { command: 'claude', args, env: { ...conn.env, ...env }, unset: conn.unset, stdin: prompt, summarize: summarizeClaude };
 }
 
-function claudePermissions(autonomy: Autonomy, role: Role, mcp: string[]): string[] {
+/** Claude Code edits are limited to the working directory; the architect only gets read tools. */
+function claudePermissions(autonomy: Autonomy, role: Role, mcp: string[], production = false): string[] {
   if (autonomy === 'bypass') return ['--dangerously-skip-permissions'];
   const readOnly = ['Read', 'Grep', 'Glob', 'Bash(git log:*)', 'Bash(git diff:*)', 'Bash(git show:*)', 'Bash(git status:*)'];
   if (role === 'architect') {
     // Only pre-approved tools run; anything else is denied without prompting.
     return ['--permission-mode', 'dontAsk', '--allowedTools', ...mcp, ...readOnly];
   }
-  const git = ['Bash(git add:*)', 'Bash(git commit:*)', 'Bash(git merge:*)'];
+  // production: git is optional, so the executor may also initialise a repository when a task needs it.
+  const git = ['Bash(git add:*)', 'Bash(git commit:*)', 'Bash(git merge:*)', ...(production ? ['Bash(git init:*)'] : [])];
   if (autonomy === 'manual') return ['--permission-mode', 'acceptEdits', '--allowedTools', ...mcp, ...readOnly, ...git];
   if (autonomy === 'review') return ['--permission-mode', 'acceptEdits', '--allowedTools', ...mcp, ...readOnly, ...git];
   // auto: classifier-backed auto mode decides per action.

@@ -12,12 +12,14 @@ const fmtTask = (t: Task) =>
   `${t.id} [${t.status}] "${t.title}" → ${t.assignee ?? '-'} (by ${t.createdBy}, rejections: ${t.iterations})` +
   (t.description ? `\n  description: ${t.description}` : '') +
   (t.reviewNotes ? `\n  review notes: ${t.reviewNotes}` : '') +
-  (t.summary ? `\n  executor summary: ${t.summary}` : '');
+  (t.summary ? `\n  executor summary: ${t.summary}` : '') +
+  (t.deliverables?.length ? `\n  deliverables: ${t.deliverables.join(', ')}` : '');
 
 /** Build an MCP server bound to one authenticated agent. */
 export function buildMcpServer(store: Store, agent: Agent): McpServer {
   const server = new McpServer({ name: 'agent-hub', version: '0.1.0' });
   const pid = agent.projectId;
+  const project = store.getProject(pid);
   const guard = async <T>(fn: () => T | Promise<T>) => {
     try {
       return text(await fn());
@@ -43,7 +45,17 @@ export function buildMcpServer(store: Store, agent: Agent): McpServer {
           `Project: ${s.project.name} (autonomy: ${s.project.autonomy}, base branch: ${s.project.baseBranch})`,
           `Goal:\n${s.project.goal || '(not set — ask the human)'}`,
           `Team: ${s.agents.map((a) => `${label(a)} (${a.role}, ${a.provider})`).join(', ')}, plus "${HUMAN}". Use the address in post_message "to".`,
-          `Your git branch: ${agentBranch(agent.name)}`,
+          s.project.kind === 'production'
+            ? [
+                `Project type: production — shared working directory, deliverables are reviewed and accepted without git merge.`,
+                `Working directory (on the runner): ${s.project.repoPath || '(being prepared by the runner)'}`,
+                `Your access: ${me.role === 'architect' ? 'read-only (review the files, do not modify them)' : 'read and write'}`,
+              ].join('\n')
+            : [
+                `Project type: development — git repository, your work happens in a worktree and is merged into ${s.project.baseBranch} after approval.`,
+                `Repository (on the runner): ${s.project.repoPath || '(being prepared by the runner)'}`,
+                `Your git branch: ${agentBranch(agent.name)}`,
+              ].join('\n'),
           `Tasks:\n${s.tasks.map(fmtTask).join('\n') || '(none)'}`,
         ].join('\n\n');
       }),
@@ -136,7 +148,9 @@ export function buildMcpServer(store: Store, agent: Agent): McpServer {
       'review_task',
       {
         description:
-          'Approve or reject a task in "review". Inspect the executor branch first (git diff base...branch). Reject with concrete, actionable notes.',
+          project.kind === 'production'
+            ? 'Approve or reject a task in "review". Inspect the delivered files (task deliverables) in the working directory first. Approve = the result is accepted (no merge). Reject with concrete, actionable notes.'
+            : 'Approve or reject a task in "review". Inspect the executor branch first (git diff base...branch). Reject with concrete, actionable notes.',
         inputSchema: {
           taskId: z.string(),
           decision: z.enum(['approve', 'reject']),
@@ -165,11 +179,18 @@ export function buildMcpServer(store: Store, agent: Agent): McpServer {
     server.registerTool(
       'submit_for_review',
       {
-        description: `Submit finished work for review. Commit everything on your branch (${agentBranch(agent.name)}) BEFORE calling this. Summary: what changed, how you verified it.`,
-        inputSchema: { taskId: z.string(), summary: z.string().min(1) },
+        description:
+          project.kind === 'production'
+            ? 'Submit finished work for review. Pass `files`: every file you created or changed for this task, relative to the working directory (required). Summary: what you produced and how you checked it. No git commit is needed.'
+            : `Submit finished work for review. Commit everything on your branch (${agentBranch(agent.name)}) BEFORE calling this. Summary: what changed, how you verified it. Optionally list key files in \`files\`.`,
+        inputSchema: {
+          taskId: z.string(),
+          summary: z.string().min(1),
+          files: z.array(z.string().min(1).max(500)).max(500).optional().describe('Result files, relative to the project directory'),
+        },
       },
-      ({ taskId, summary }) =>
-        guard(() => `Task ${store.submitForReview(pid, agent.name, taskId, summary).id} submitted for review.`),
+      ({ taskId, summary, files }) =>
+        guard(() => `Task ${store.submitForReview(pid, agent.name, taskId, summary, files ?? []).id} submitted for review.`),
     );
   }
 

@@ -6,6 +6,7 @@ import {
   type Approval,
   type Autonomy,
   type ModelOption,
+  type ProjectKind,
   type Provider,
   type Media,
   type Project,
@@ -19,8 +20,8 @@ import { SettingsView, type SettingsData } from './Settings.tsx';
 import { AgentSettings } from './AgentSettings.tsx';
 
 const AUTONOMY_INFO: Record<Autonomy, string> = {
-  manual: 'Каждую задачу и каждое слияние одобряете вы',
-  review: 'Задачи идут сами, слияния — после вашего одобрения',
+  manual: 'Каждую задачу и каждое слияние / приёмку результата одобряете вы',
+  review: 'Задачи идут сами, слияние / приёмка результата — после вашего одобрения',
   auto: 'Всё автоматически, вы только наблюдаете',
   bypass: 'Без песочницы и проверок. Только в изолированной среде!',
 };
@@ -252,6 +253,7 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
     maxIterations: 3,
   });
   const [source, setSource] = useState<'new' | 'clone' | 'local'>('new');
+  const [kind, setKind] = useState<ProjectKind>('development');
   const [err, setErr] = useState('');
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) =>
     setF({ ...f, [k]: e.target.type === 'number' ? Number(e.target.value) : e.target.value });
@@ -260,9 +262,10 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
     try {
       const s = await api.post<ProjectState>('/api/projects', {
         ...f,
+        kind,
         repoPath: source === 'local' ? f.repoPath.trim() : '',
-        repoUrl: source === 'clone' ? f.repoUrl.trim() : '',
-        autoPush: source === 'clone' && f.autoPush,
+        repoUrl: kind === 'development' && source === 'clone' ? f.repoUrl.trim() : '',
+        autoPush: kind === 'development' && source === 'clone' && f.autoPush,
         architect: { provider: f.architect },
         executor: { provider: f.executor },
       });
@@ -283,51 +286,110 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
         <textarea rows={6} value={f.goal} onChange={set('goal')} placeholder="Опишите продукт, ограничения, стек, критерии готовности…" />
       </label>
       <div className="field">
-        <span className="label">Код проекта</span>
-        <div className="segmented" role="radiogroup">
+        <span className="label">Тип проекта</span>
+        <div className="segmented two" role="radiogroup" aria-label="Тип проекта">
           {(
             [
-              ['new', 'Новый репозиторий'],
-              ['clone', 'Клонировать из Git'],
-              ['local', 'Локальная папка'],
+              ['development', 'Development', 'код в git-репозитории'],
+              ['production', 'Production', 'документы, медиа, любые файлы'],
             ] as const
-          ).map(([id, label]) => (
-            <button key={id} type="button" role="radio" aria-checked={source === id} className={source === id ? 'active' : ''} onClick={() => setSource(id)}>
-              {label}
+          ).map(([id, label, hint]) => (
+            <button key={id} type="button" role="radio" aria-checked={kind === id}
+              className={kind === id ? 'active' : ''}
+              onClick={() => {
+                setKind(id);
+                if (id === 'production' && source === 'clone') setSource('new');
+              }}
+            >
+              <strong>{label}</strong> <span className="seg-hint">— {hint}</span>
             </button>
           ))}
         </div>
         <span className="muted small">
-          {source === 'new' && 'Runner создаст пустой git-репозиторий в своей рабочей папке.'}
-          {source === 'clone' && 'Runner склонирует репозиторий (GitHub, GitLab…) сразу после создания проекта. Для приватных — токен в Настройках → Git, либо вход в git на машине runner’а.'}
-          {source === 'local' && 'Существующий git-репозиторий на машине runner’а. В нём должна быть открыта базовая ветка без незакоммиченных изменений.'}
+          {kind === 'development'
+            ? 'Агенты работают в git: у каждого своя рабочая копия (worktree), результат — коммиты, ревью и слияние в базовую ветку.'
+            : 'Одна общая рабочая папка проекта. Исполнитель создаёт файлы (документы, изображения, аудио, видео и т.д.), архитектор проверяет их. Задача завершается приёмкой результата — без обязательных коммитов и слияний. Git можно использовать по желанию.'}
         </span>
       </div>
-      {source === 'clone' && (
+      {kind === 'production' ? (
         <>
-          <label>
-            URL репозитория
-            <input value={f.repoUrl} onChange={set('repoUrl')} placeholder="https://github.com/user/repo.git" required />
-          </label>
-          <label className="check">
-            <input type="checkbox" checked={f.autoPush} onChange={(e) => setF({ ...f, autoPush: e.target.checked })} />
-            Отправлять (push) базовую ветку в удалённый репозиторий после каждого слияния
-          </label>
+          <div className="field">
+            <span className="label">Рабочая папка на runner’е</span>
+            <div className="segmented two" role="radiogroup" aria-label="Рабочая папка">
+              {(
+                [
+                  ['new', 'Создать новую'],
+                  ['local', 'Существующая папка'],
+                ] as const
+              ).map(([id, label]) => (
+                <button key={id} type="button" role="radio" aria-checked={source === id} className={source === id ? 'active' : ''} onClick={() => setSource(id)}>
+                  {label}
+                </button>
+              ))}
+            </div>
+            <span className="muted small">
+              {source === 'local'
+                ? 'Папка будет создана, если её нет. Она не может совпадать с папкой другого проекта или быть вложенной в неё, а также быть корнем диска или домашней папкой целиком.'
+                : 'Runner создаст отдельную папку в своей рабочей директории (workspace/projects/…).'}
+            </span>
+          </div>
+          {source === 'local' && (
+            <label>
+              Путь к папке на машине runner’а
+              <input value={f.repoPath} onChange={set('repoPath')} placeholder="C:\work\my-campaign" required />
+            </label>
+          )}
         </>
-      )}
-      <div className="row">
-        {source === 'local' && (
-          <label>
-            Путь к репозиторию на машине runner’а
-            <input value={f.repoPath} onChange={set('repoPath')} placeholder="C:\projects\my-app" required />
-          </label>
+      ) : (
+        <>
+        <div className="field">
+          <span className="label">Код проекта</span>
+          <div className="segmented" role="radiogroup">
+            {(
+              [
+                ['new', 'Новый репозиторий'],
+                ['clone', 'Клонировать из Git'],
+                ['local', 'Локальная папка'],
+              ] as const
+            ).map(([id, label]) => (
+              <button key={id} type="button" role="radio" aria-checked={source === id} className={source === id ? 'active' : ''} onClick={() => setSource(id)}>
+                {label}
+              </button>
+            ))}
+          </div>
+          <span className="muted small">
+            {source === 'new' && 'Runner создаст пустой git-репозиторий в своей рабочей папке.'}
+            {source === 'clone' && 'Runner склонирует репозиторий (GitHub, GitLab…) сразу после создания проекта. Для приватных — токен в Настройках → Git, либо вход в git на машине runner’а.'}
+            {source === 'local' && 'Существующий git-репозиторий на машине runner’а. В нём должна быть открыта базовая ветка без незакоммиченных изменений.'}
+          </span>
+        </div>
+        {source === 'clone' && (
+          <>
+            <label>
+              URL репозитория
+              <input value={f.repoUrl} onChange={set('repoUrl')} placeholder="https://github.com/user/repo.git" required />
+            </label>
+            <label className="check">
+              <input type="checkbox" checked={f.autoPush} onChange={(e) => setF({ ...f, autoPush: e.target.checked })} />
+              Отправлять (push) базовую ветку в удалённый репозиторий после каждого слияния
+            </label>
+          </>
         )}
-        <label>
-          Базовая ветка
-          <input value={f.baseBranch} onChange={set('baseBranch')} />
-          {source === 'clone' && <span className="muted small">Если такой ветки нет — возьмём основную ветку репозитория.</span>}
-        </label>
-      </div>
+        <div className="row">
+          {source === 'local' && (
+            <label>
+              Путь к репозиторию на машине runner’а
+              <input value={f.repoPath} onChange={set('repoPath')} placeholder="C:\projects\my-app" required />
+            </label>
+          )}
+          <label>
+            Базовая ветка
+            <input value={f.baseBranch} onChange={set('baseBranch')} />
+            {source === 'clone' && <span className="muted small">Если такой ветки нет — возьмём основную ветку репозитория.</span>}
+          </label>
+        </div>
+          </>
+      )}
       <div className="row">
         <label>
           Архитектор
@@ -401,9 +463,17 @@ function ProjectView({
     <div className="project">
       <header className="phead">
         <div>
-          <h2>{p.name}</h2>
+          <h2>
+            {p.name} <span className={`kind-badge ${p.kind}`}>{p.kind === 'production' ? 'Production' : 'Development'}</span>
+          </h2>
           <div className="muted small">
-            {p.repoUrl ? p.repoUrl : p.repoPath || 'репозиторий будет создан runner’ом'} · {p.baseBranch} · запусков {p.runCount}/{p.maxRuns}
+            {p.kind === 'production' ? (
+              <>рабочая папка: {p.repoPath || 'создаётся runner’ом…'} · запусков {p.runCount}/{p.maxRuns}</>
+            ) : (
+              <>
+                {p.repoUrl ? p.repoUrl : p.repoPath || 'репозиторий будет создан runner’ом'} · {p.baseBranch} · запусков {p.runCount}/{p.maxRuns}
+              </>
+            )}
           </div>
         </div>
         <div className="controls">
@@ -430,7 +500,7 @@ function ProjectView({
         </div>
       </header>
       {p.autonomy === 'bypass' && <div className="warn">Режим bypass: агенты выполняют любые команды без песочницы.</div>}
-      {p.repoUrl && (
+      {p.kind === 'development' && p.repoUrl && (
         <div className="repo-bar">
           <span className="repo-icon" aria-hidden>
             ⎇
@@ -485,6 +555,7 @@ function ProjectView({
           api={api}
           projectId={p.id}
           agent={editingAgent}
+          projectKind={p.kind}
           models={models[editingAgent.provider] ?? []}
           hasOpenTasks={tasks.some((t) => !['done', 'cancelled'].includes(t.status))}
           onClose={() => setEditing(null)}
@@ -496,7 +567,7 @@ function ProjectView({
         <section className="approvals">
           <h3>Нужно ваше решение ({pending.length})</h3>
           {pending.map((a) => (
-            <ApprovalCard key={a.id} a={a} onResolve={(decision, response) => act(() => api.post(`/api/approvals/${a.id}`, { decision, response }))} />
+            <ApprovalCard key={a.id} a={a} production={p.kind === 'production'} onResolve={(decision, response) => act(() => api.post(`/api/approvals/${a.id}`, { decision, response }))} />
           ))}
         </section>
       )}
@@ -526,7 +597,7 @@ function ProjectView({
           />
         </div>
         <div className={`pane ${tab === 'tasks' ? 'show' : ''}`}>
-          <Tasks tasks={tasks} onCancel={(id) => act(() => api.post(`${base}/tasks/${id}/cancel`))} onCreate={(title, description) => act(() => api.post(`${base}/tasks`, { title, description }))} />
+          <Tasks tasks={tasks} production={p.kind === 'production'} onCancel={(id) => act(() => api.post(`${base}/tasks/${id}/cancel`))} onCreate={(title, description) => act(() => api.post(`${base}/tasks`, { title, description }))} />
         </div>
         <div className={`pane ${tab === 'runs' ? 'show' : ''}`}>
           <MediaList media={media} mediaUrl={(id) => api.mediaUrl(id)} onDelete={(id) => confirm('Удалить аудио из хаба? Файл в репозитории останется.') && act(() => api.del(`/api/media/${id}`))} />
@@ -537,9 +608,9 @@ function ProjectView({
   );
 }
 
-function ApprovalCard({ a, onResolve }: { a: Approval; onResolve: (d: 'approved' | 'rejected', r: string) => void }) {
+function ApprovalCard({ a, production, onResolve }: { a: Approval; production: boolean; onResolve: (d: 'approved' | 'rejected', r: string) => void }) {
   const [resp, setResp] = useState('');
-  const kind = { task: 'Новая задача', merge: 'Слияние', question: 'Вопрос', escalation: 'Эскалация' }[a.kind];
+  const kind = { task: 'Новая задача', merge: production ? 'Приёмка результата' : 'Слияние', question: 'Вопрос', escalation: 'Эскалация' }[a.kind];
   return (
     <div className="approval card">
       <div className="small muted">
@@ -645,7 +716,17 @@ function Chat({
   );
 }
 
-function Tasks({ tasks, onCancel, onCreate }: { tasks: Task[]; onCancel: (id: string) => void; onCreate: (t: string, d: string) => void }) {
+function Tasks({
+  tasks,
+  production,
+  onCancel,
+  onCreate,
+}: {
+  tasks: Task[];
+  production: boolean;
+  onCancel: (id: string) => void;
+  onCreate: (t: string, d: string) => void;
+}) {
   const [title, setTitle] = useState('');
   const [desc, setDesc] = useState('');
   const order: TaskStatus[] = ['proposed', 'review', 'merge_pending', 'in_progress', 'todo', 'done', 'cancelled'];
@@ -656,7 +737,7 @@ function Tasks({ tasks, onCancel, onCreate }: { tasks: Task[]; onCancel: (id: st
       {sorted.map((t) => (
         <details key={t.id} className={`task ${t.status}`}>
           <summary>
-            <span className={`pill ${t.status}`}>{STATUS_LABEL[t.status]}</span>
+            <span className={`pill ${t.status}`}>{production && t.status === 'merge_pending' ? 'Ждёт приёмки' : STATUS_LABEL[t.status]}</span>
             <span className="title">{t.title}</span>
             <span className="muted small">
               → {t.assignee} {t.iterations > 0 && `· отказов ${t.iterations}`}
@@ -666,6 +747,18 @@ function Tasks({ tasks, onCancel, onCreate }: { tasks: Task[]; onCancel: (id: st
             {t.id} · создал {t.createdBy}
           </div>
           {t.description && <pre className="details">{t.description}</pre>}
+          {t.deliverables?.length > 0 && (
+            <>
+              <div className="small muted">Результаты ({t.deliverables.length})</div>
+              <ul className="deliverables">
+                {t.deliverables.map((d) => (
+                  <li key={d}>
+                    <code>{d}</code>
+                  </li>
+                ))}
+              </ul>
+            </>
+          )}
           {t.summary && (
             <>
               <div className="small muted">Отчёт исполнителя</div>

@@ -6,8 +6,9 @@
 //   2. RESPONSIBILITIES — editable per agent (defaults per role below).
 //   3. OPERATOR INSTRUCTIONS — editable per agent, free-form.
 // If 2/3 conflict with 1, the protocol wins — the prompt says so explicitly.
-import { HUMAN, agentBranch, agentLabel, type Agent, type Project, type Role } from './index.ts';
+import { HUMAN, agentBranch, agentLabel, type Agent, type Project, type ProjectKind, type Role } from './index.ts';
 
+/** Default responsibilities for development projects (kept under this name for compatibility). */
 export const DEFAULT_RESPONSIBILITIES: Record<Role, string> = {
   architect: `- Own the plan and the quality bar for the project.
 - Break the goal into small, verifiable tasks; every task description contains acceptance criteria.
@@ -17,6 +18,38 @@ export const DEFAULT_RESPONSIBILITIES: Record<Role, string> = {
   executor: `- Implement the tasks assigned to you with clean, focused changes.
 - Verify your work (build, tests, run the code) before submitting.
 - Keep changes within the scope of the task; mention follow-ups instead of doing them silently.`,
+};
+
+export const PRODUCTION_RESPONSIBILITIES: Record<Role, string> = {
+  architect: `- Own the plan and the quality bar for the project's deliverables.
+- Break the goal into small, checkable tasks; every task description states the expected files (names/formats) and acceptance criteria.
+- Keep at most 1–2 tasks open for the executor at a time; create the next ones after acceptance.
+- Review results critically: completeness against the criteria, accuracy, quality, consistency with earlier deliverables.
+- Do not produce deliverables yourself.`,
+  executor: `- Produce the deliverables requested by your tasks (documents, data, images, audio, video, code — whatever the task asks for).
+- Check your results before submitting: open/inspect the files, verify formats, sizes and content against the acceptance criteria.
+- Keep the working directory organized; do not delete or overwrite other materials unless the task says so.`,
+};
+
+/** Default responsibilities for a project kind and role. */
+export function defaultResponsibilities(kind: ProjectKind, role: Role): string {
+  return (kind === 'production' ? PRODUCTION_RESPONSIBILITIES : DEFAULT_RESPONSIBILITIES)[role];
+}
+
+/** Mandatory production workflow — no worktrees, no merge; review = inspecting delivered files. */
+const PRODUCTION_PROTOCOL: Record<Role, () => string> = {
+  architect: () => `Role: ARCHITECT and reviewer.
+- Create work for the executor only with create_task. State the expected deliverable files and acceptance criteria.
+- For every task in "review": open and inspect the files listed in the task's deliverables (get_context / list_tasks show them) in the working directory, then call review_task — approve (the result is accepted, nothing is merged), or reject with concrete, actionable notes.
+- You have read-only access: never create, modify or delete files in the working directory.
+- Answer the executor's questions with post_message. Use ask_human only for real product decisions.
+- When the goal is fully achieved, post_message to "${HUMAN}" with a summary and stop creating tasks.`,
+  executor: () => `Role: EXECUTOR.
+- For each of your tasks in "todo"/"in_progress": claim_task, produce the result in the working directory.
+- Then call submit_for_review with a summary and \`files\` — the list of files you created or changed (paths relative to the working directory). The reviewer checks exactly these files.
+- No git commit or merge is required to finish a task.
+- If a task has review notes, address every point before resubmitting.
+- If something is unclear, post_message to the architect (or ask_human) and end your turn instead of guessing big decisions.`,
 };
 
 /** Mandatory, role-specific workflow — how the role uses hub tools. Not editable. */
@@ -43,6 +76,8 @@ export interface PromptInput {
   notes: string[];
   media?: { voice: string; maxChars: number; ext: string };
   audioAvailable?: boolean;
+  /** production: whether the working directory is a git repository. */
+  workdirIsGit?: boolean;
 }
 
 export interface AgentPrompt {
@@ -56,7 +91,7 @@ function mediaText(i: PromptInput): string {
   if (i.media) {
     return `
 Audio generation (ElevenLabs) is available through the "media" MCP server:
-- media elevenlabs_text_to_speech: speak a finished script into an audio file in the repo (default voice ${i.media.voice || 'not set'}, max ${i.media.maxChars} chars per call — split longer scripts into numbered parts like audio/part-01.${i.media.ext}).
+- media elevenlabs_text_to_speech: speak a finished script into an audio file in the project directory (default voice ${i.media.voice || 'not set'}, max ${i.media.maxChars} chars per call — split longer scripts into numbered parts like audio/part-01.${i.media.ext}).
 - media elevenlabs_sound_effect: generate a sound effect / ambience from a prompt.
 - media elevenlabs_list_voices: list voices if a task asks for a specific one.
 Write and proofread the text before generating — every character is billed. Commit the generated files together with the script.
@@ -64,7 +99,7 @@ Write and proofread the text before generating — every character is billed. Co
   }
   if (i.audioAvailable && i.agent.role === 'architect') {
     return `
-The executor can generate speech and sound effects with ElevenLabs (files saved into the repo). You may plan tasks like "write a voice-over script and generate audio/intro.mp3"; specify the voice/tone and target length in the task.
+The executor can generate speech and sound effects with ElevenLabs (files saved into the project directory). You may plan tasks like "write a voice-over script and generate audio/intro.mp3"; specify the voice/tone and target length in the task.
 `;
   }
   return '';
@@ -77,17 +112,29 @@ export function buildAgentPrompt(i: PromptInput): AgentPrompt {
   const base = project.baseBranch;
   const who = (a: Agent) => (a.displayName && a.displayName !== a.name ? `"${a.displayName}" (address "${a.name}", ${a.role})` : `"${a.name}" (${a.role})`);
 
+  const production = project.kind === 'production';
+  const workspaceText = production
+    ? `Working directory (shared by the whole team, project type: production): ${cwd}
+All project materials live here. Keep deliverables organized in folders (e.g. docs/, images/, audio/, video/, data/).
+Work only inside this directory: do not read or write files outside it.
+${
+  i.workdirIsGit
+    ? 'This directory is a git repository. You may commit if it helps, but a commit is not required to finish a task. Never push.'
+    : 'Git is optional here: use `git init` only if a task needs version control.'
+}`
+    : `Working directory (project type: development): ${cwd}
+This is a git worktree on branch ${agentBranch(agent.name)} (base branch: ${base}).${
+        project.repoUrl ? `\nThe project is cloned from a remote repository. Never run git push/pull/fetch yourself — the runner syncs with the remote and merges approved work.` : ''
+      }`;
+
   const system = `=== SYSTEM PROTOCOL (mandatory) ===
 You are ${agent.displayName && agent.displayName !== agent.name ? `"${agent.displayName}" — your hub address is "${agent.name}"` : `"${agent.name}"`}, part of an autonomous agent team coordinated through the "hub" MCP server (tools prefixed with hub).
 Teammates: ${others.map(who).join(', ') || '(none)'}, and the human operator "${HUMAN}". Address messages by hub address (the name in quotes after "address", or the plain name).
-Project: ${project.name}. Autonomy mode: ${project.autonomy}.
+Project: ${project.name}. Type: ${production ? 'production' : 'development'}. Autonomy mode: ${project.autonomy}.
 
-${ROLE_PROTOCOL[agent.role](base, agentBranch(executor))}
+${production ? PRODUCTION_PROTOCOL[agent.role]() : ROLE_PROTOCOL[agent.role](base, agentBranch(executor))}
 ${mediaText(i)}
-Working directory: ${cwd}
-This is a git worktree on branch ${agentBranch(agent.name)} (base branch: ${base}).${
-    project.repoUrl ? `\nThe project is cloned from a remote repository. Never run git push/pull/fetch yourself — the runner syncs with the remote and merges approved work.` : ''
-  }
+${workspaceText}
 
 You were woken up because:
 ${reasons.map((r) => `- ${r}`).join('\n')}
@@ -98,7 +145,7 @@ Turn protocol:
 3. Keep messages short and concrete. Never poll or wait in a loop — when there is nothing more to do right now, finish your turn. You will be woken again on new messages, tasks or reviews.`;
 
   // `?? ` guards keep the runner working against an older hub that does not send these fields yet.
-  const responsibilities = (agent.responsibilities ?? DEFAULT_RESPONSIBILITIES[agent.role]).trim();
+  const responsibilities = (agent.responsibilities ?? defaultResponsibilities(project.kind ?? 'development', agent.role)).trim();
   const instructions = (agent.instructions ?? '').trim();
 
   const parts = [system];

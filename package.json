@@ -18,7 +18,8 @@
     "ui-check": "node scripts/ui-check.mjs",
     "test:git": "tsx scripts/git-flow.ts",
     "test:media": "tsx scripts/media-flow.ts",
-    "test:agents": "tsx scripts/agent-settings.ts"
+    "test:agents": "tsx scripts/agent-settings.ts",
+    "test:production": "tsx scripts/production-flow.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

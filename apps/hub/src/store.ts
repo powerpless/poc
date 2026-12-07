@@ -2,6 +2,9 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_ELEVENLABS_SETTINGS,
+  dirsOverlap,
+  normalizeProjectRelPath,
+  type ProjectKind,
   type AgentSettingsPatch,
   DEFAULT_GIT_SETTINGS,
   DEFAULT_PROVIDER_SETTINGS,
@@ -36,6 +39,14 @@ type Row = Record<string, any>;
 const now = () => new Date().toISOString();
 const shortId = (p: string) => `${p}_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
 const LOG_CAP = 60_000;
+const parseList = (v: unknown): string[] => {
+  try {
+    const a = JSON.parse(String(v ?? '[]'));
+    return Array.isArray(a) ? a.map(String) : [];
+  } catch {
+    return [];
+  }
+};
 const PROVIDERS: Provider[] = ['codex', 'claude'];
 
 export class HubError extends Error {
@@ -48,6 +59,7 @@ const toProject = (r: Row): Project => ({
   id: r.id,
   name: r.name,
   goal: r.goal,
+  kind: r.kind ?? 'development',
   repoPath: r.repo_path,
   repoUrl: r.repo_url ?? '',
   autoPush: !!r.auto_push,
@@ -84,6 +96,7 @@ const toTask = (r: Row): Task => ({
   iterations: r.iterations,
   reviewNotes: r.review_notes,
   summary: r.summary,
+  deliverables: parseList(r.deliverables),
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });
@@ -137,6 +150,7 @@ export interface CreateProjectInput {
   name: string;
   goal?: string;
   repoPath?: string;
+  kind?: ProjectKind;
   repoUrl?: string;
   autoPush?: boolean;
   baseBranch?: string;
@@ -173,16 +187,19 @@ export class Store {
   }
 
   createProject(input: CreateProjectInput): ProjectState {
+    if (input.kind === 'production' && input.repoUrl) throw new HubError('production-проект не клонируется из git: укажите рабочую папку');
+    if (input.repoPath) this.assertDirIsolated(input.repoPath, null);
     const id = shortId('p');
     this.db
       .prepare(
-        `INSERT INTO projects (id, name, goal, repo_path, repo_url, auto_push, base_branch, autonomy, status, max_runs, max_iterations, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'paused', ?, ?, ?)`,
+        `INSERT INTO projects (id, name, goal, kind, repo_path, repo_url, auto_push, base_branch, autonomy, status, max_runs, max_iterations, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'paused', ?, ?, ?)`,
       )
       .run(
         id,
         input.name,
         input.goal ?? '',
+        input.kind ?? 'development',
         input.repoPath ?? '',
         input.repoUrl ?? '',
         input.autoPush ? 1 : 0,
@@ -207,6 +224,7 @@ export class Store {
     patch: Partial<Pick<Project, 'name' | 'goal' | 'repoPath' | 'repoUrl' | 'autoPush' | 'baseBranch' | 'autonomy' | 'status' | 'maxRuns' | 'maxIterations'>>,
   ): Project {
     const before = this.getProject(id);
+    if (patch.repoPath) this.assertDirIsolated(patch.repoPath, id);
     const cols: Record<string, string> = {
       name: 'name',
       goal: 'goal',
@@ -238,6 +256,19 @@ export class Store {
     if (!p.repoUrl && push) throw new HubError('у проекта нет удалённого репозитория');
     if (!this.runnerStatus.online) throw new HubError('runner не подключён', 409);
     this.emit({ type: 'project.sync', projectId: id, push });
+  }
+
+  /**
+   * Project directories must not overlap: no project may use the same directory as another, or one
+   * nested inside another's, so agents of one project cannot reach another project's materials.
+   */
+  assertDirIsolated(dir: string, selfId: string | null) {
+    for (const other of this.listProjects()) {
+      if (other.id === selfId || !other.repoPath) continue;
+      if (dirsOverlap(dir, other.repoPath)) {
+        throw new HubError(`папка пересекается с папкой проекта «${other.name}» (${other.repoPath}) — у каждого проекта должна быть своя отдельная папка`, 409);
+      }
+    }
   }
 
   deleteProject(id: string) {
@@ -458,7 +489,7 @@ export class Store {
     return toTask(r);
   }
 
-  private patchTask(projectId: string, id: string, patch: Partial<Record<'status' | 'assignee' | 'iterations' | 'review_notes' | 'summary', any>>): Task {
+  private patchTask(projectId: string, id: string, patch: Partial<Record<'status' | 'assignee' | 'iterations' | 'review_notes' | 'summary' | 'deliverables', any>>): Task {
     for (const [k, v] of Object.entries(patch)) {
       this.db.prepare(`UPDATE tasks SET ${k} = ?, updated_at = ? WHERE project_id = ? AND id = ?`).run(v, now(), projectId, id);
     }
@@ -495,19 +526,24 @@ export class Store {
     return this.patchTask(projectId, id, { status: 'in_progress', assignee: agent });
   }
 
-  submitForReview(projectId: string, agent: string, id: string, summary: string): Task {
+  submitForReview(projectId: string, agent: string, id: string, summary: string, files: string[] = []): Task {
+    const p = this.getProject(projectId);
     const t = this.getTask(projectId, id);
     if (t.assignee !== agent) throw new HubError('only the assignee can submit this task');
     if (!['todo', 'in_progress'].includes(t.status)) throw new HubError(`task is ${t.status}`);
-    const task = this.patchTask(projectId, id, { status: 'review', summary });
+    const deliverables: string[] = [];
+    for (const f of files) {
+      const n = normalizeProjectRelPath(f);
+      if (!n) throw new HubError(`invalid file path "${f}": use paths relative to the project directory, without ".."`);
+      if (!deliverables.includes(n)) deliverables.push(n);
+    }
+    if (p.kind === 'production' && !deliverables.length) {
+      throw new HubError('production project: pass "files" — the files you created or changed, relative to the working directory');
+    }
+    const task = this.patchTask(projectId, id, { status: 'review', summary, deliverables: JSON.stringify(deliverables) });
     const reviewer = t.createdBy !== HUMAN ? t.createdBy : this.architectOf(projectId).name;
-    this.postMessage(
-      projectId,
-      agent,
-      reviewer,
-      `Task "${t.title}" (${id}) is ready for review on branch ${agentBranch(agent)}.\n\n${summary}`,
-      id,
-    );
+    const where = p.kind === 'production' ? `Files:\n${deliverables.map((d) => `- ${d}`).join('\n')}` : `Branch: ${agentBranch(agent)}${deliverables.length ? `\nFiles:\n${deliverables.map((d) => `- ${d}`).join('\n')}` : ''}`;
+    this.postMessage(projectId, agent, reviewer, `Task "${t.title}" (${id}) is ready for review.\n${where}\n\n${summary}`, id);
     return task;
   }
 
@@ -517,7 +553,23 @@ export class Store {
     if (t.status !== 'review') throw new HubError(`task is ${t.status}, not in review`);
     if (decision === 'approve') {
       const task = this.patchTask(projectId, id, { status: 'merge_pending', review_notes: notes });
-      if (p.autonomy === 'manual' || p.autonomy === 'review') {
+      const needsHuman = p.autonomy === 'manual' || p.autonomy === 'review';
+      if (p.kind === 'production') {
+        // No git merge: the reviewed result is accepted as is (by the human in manual/review modes).
+        if (needsHuman) {
+          this.createApproval(
+            projectId,
+            'merge',
+            reviewer,
+            id,
+            `Accept result of "${t.title}"`,
+            `Reviewer notes:\n${notes}\n\nFiles:\n${t.deliverables.map((d) => `- ${d}`).join('\n') || '(none)'}\n\nExecutor summary:\n${t.summary}`,
+          );
+          return task;
+        }
+        return this.acceptTask(projectId, id);
+      }
+      if (needsHuman) {
         this.createApproval(projectId, 'merge', reviewer, id, `Merge "${t.title}" into ${p.baseBranch}`, `Reviewer notes:\n${notes}\n\nExecutor summary:\n${t.summary}`);
       } else {
         this.requestMerge(projectId, task);
@@ -539,6 +591,15 @@ export class Store {
     }
     const task = this.patchTask(projectId, id, { status: 'todo', iterations, review_notes: notes });
     this.postMessage(projectId, reviewer, t.assignee, `Changes requested on "${t.title}" (${id}):\n${notes}`, id);
+    return task;
+  }
+
+  /** Production projects: finish an approved task without any git step. */
+  private acceptTask(projectId: string, taskId: string): Task {
+    const t = this.getTask(projectId, taskId);
+    const task = this.patchTask(projectId, taskId, { status: 'done' });
+    this.postMessage(projectId, SYSTEM, null, `Task "${t.title}" accepted.${t.deliverables.length ? `\nFiles: ${t.deliverables.join(', ')}` : ''}`, taskId, false);
+    this.wake(projectId, this.architectOf(projectId).name, `task accepted: ${t.title} — plan next step`);
     return task;
   }
 
@@ -607,10 +668,13 @@ export class Store {
         break;
       case 'merge':
         if (!task) break;
-        if (ok) this.requestMerge(pid, task);
-        else {
+        if (ok) {
+          if (this.getProject(pid).kind === 'production') this.acceptTask(pid, task.id);
+          else this.requestMerge(pid, task);
+        } else {
+          const what = this.getProject(pid).kind === 'production' ? 'The result' : 'Merge';
           this.patchTask(pid, task.id, { status: 'todo', review_notes: response });
-          this.postMessage(pid, HUMAN, task.assignee, `Merge of "${task.title}" was declined.${response ? `\n${response}` : ''}`, task.id);
+          this.postMessage(pid, HUMAN, task.assignee, `${what} of "${task.title}" was declined.${response ? `\n${response}` : ''}`, task.id);
         }
         break;
       case 'escalation':

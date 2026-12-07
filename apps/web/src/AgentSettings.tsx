@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
-import type { Agent, ModelOption, Role } from '@agent-hub/shared';
-import { DEFAULT_RESPONSIBILITIES } from '@agent-hub/shared/prompt';
+import type { Agent, ModelOption, ProjectKind, Role } from '@agent-hub/shared';
+import { defaultResponsibilities } from '@agent-hub/shared/prompt';
 import type { Api } from './api.ts';
 
 const ROLE_LABEL: Record<Role, string> = { architect: 'Архитектор', executor: 'Исполнитель' };
@@ -21,6 +21,7 @@ export function AgentSettings({
   api,
   projectId,
   agent,
+  projectKind,
   models,
   hasOpenTasks,
   onClose,
@@ -29,6 +30,7 @@ export function AgentSettings({
   api: Api;
   projectId: string;
   agent: Agent;
+  projectKind: ProjectKind;
   /** From the runner's CLI status; empty if the runner is offline. */
   models: ModelOption[];
   hasOpenTasks: boolean;
@@ -59,7 +61,7 @@ export function AgentSettings({
     setCustomModel(!!form.model && !models.some((m) => m.id === form.model));
   }, [models.length, agent.name]);
 
-  const roleDefault = DEFAULT_RESPONSIBILITIES[form.role];
+  const roleDefault = defaultResponsibilities(projectKind, form.role);
   // null = "use the role default"; show the default text so the user can edit from it.
   const responsibilitiesText = form.responsibilities ?? roleDefault;
   const usingDefaultResponsibilities = form.responsibilities === null;

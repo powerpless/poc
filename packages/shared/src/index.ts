@@ -7,11 +7,25 @@ export type Provider = 'codex' | 'claude';
 export type Role = 'architect' | 'executor';
 export type ProjectStatus = 'running' | 'paused';
 
+/**
+ * development — git repository, per-agent worktrees, commit → review → merge (the original mode).
+ * production  — one shared working directory, arbitrary deliverables (docs, images, audio, video…),
+ *               review by the other agent, no git required to finish a task.
+ */
+export type ProjectKind = 'development' | 'production';
+export const PROJECT_KINDS: ProjectKind[] = ['development', 'production'];
+
 export interface Project {
   id: string;
   name: string;
   goal: string;
-  /** Absolute path on the runner machine. Empty = runner clones repoUrl, or creates a fresh repo. */
+  /** Set at creation, never changes. Existing projects are 'development'. */
+  kind: ProjectKind;
+  /**
+   * Absolute path on the runner machine.
+   * development: the git repository (empty = runner clones repoUrl or creates a fresh repo).
+   * production:  the shared working directory (empty = runner creates one in its workspace).
+   */
   repoPath: string;
   /** Remote repository (https / ssh / file URL). Empty = local-only project. */
   repoUrl: string;
@@ -84,6 +98,8 @@ export interface Task {
   iterations: number;
   reviewNotes: string;
   summary: string;
+  /** Files the executor reported as the result (paths relative to the project directory). */
+  deliverables: string[];
   createdAt: string;
   updatedAt: string;
 }
@@ -304,6 +320,37 @@ export type HubEvent =
 
 export const HUMAN = 'human';
 export const SYSTEM = 'system';
+
+/**
+ * Validate a path an agent reports relative to the project directory (deliverables etc.).
+ * Returns the normalized forward-slash path, or null if it is absolute or escapes the directory.
+ */
+export function normalizeProjectRelPath(p: string): string | null {
+  const s = p.trim().replace(/\\/g, '/');
+  if (!s || s.startsWith('/') || /^[a-zA-Z]:/.test(s) || s.includes('\0')) return null;
+  const out: string[] = [];
+  for (const part of s.split('/')) {
+    if (!part || part === '.') continue;
+    if (part === '..') return null;
+    out.push(part);
+  }
+  return out.length ? out.join('/') : null;
+}
+
+/** Normalize an absolute directory path for overlap checks (case-insensitive on Windows drive paths). */
+export function normalizeDirForCompare(p: string): string {
+  let s = p.trim().replace(/\\/g, '/').replace(/\/+$/, '');
+  if (/^[a-zA-Z]:/.test(s)) s = s.toLowerCase();
+  return s;
+}
+
+/** True if one directory is the same as, or nested inside, the other. */
+export function dirsOverlap(a: string, b: string): boolean {
+  const x = normalizeDirForCompare(a);
+  const y = normalizeDirForCompare(b);
+  if (!x || !y) return false;
+  return x === y || x.startsWith(y + '/') || y.startsWith(x + '/');
+}
 
 /** Branch an agent works on inside its worktree. */
 export const agentBranch = (agent: string) => `hub/${agent}`;
