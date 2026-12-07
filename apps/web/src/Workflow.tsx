@@ -115,6 +115,12 @@ export function WorkflowPanel({
       <div className="wf-progress" role="progressbar" aria-valuemin={0} aria-valuemax={stages.length} aria-valuenow={done}>
         <div style={{ width: `${(done / stages.length) * 100}%` }} />
       </div>
+      {!['COMPLETED', 'CANCELLED'].includes(run.status) && (
+        <label className="check small">
+          <input type="checkbox" checked={run.autoRecoverStale} onChange={(e) => act(() => api.post(`${base}/auto-recover`, { enabled: e.target.checked }))} />
+          автоматически перепроверять зависимые устаревшие этапы (с ревью и согласованиями)
+        </label>
+      )}
       {run.reason && <div className="warn small">Причина остановки: {run.reason}</div>}
       {pendingGate && <div className="small">⏸ Ожидает вашего решения — см. «Нужно ваше решение» выше или откройте этап.</div>}
       <div className="wf-stages">
@@ -337,13 +343,14 @@ function TemplateEditor({
   onDelete,
 }: {
   template: WorkflowTemplate;
-  onSave: (patch: { name: string; description: string; stages: WorkflowStageDef[] }) => void;
+  onSave: (patch: { name: string; description: string; stages: WorkflowStageDef[]; autoRecoverStale: boolean }) => void;
   onDuplicate: () => void;
   onDelete: () => void;
 }) {
   const [name, setName] = useState(template.name);
   const [description, setDescription] = useState(template.description);
   const [stages, setStages] = useState<WorkflowStageDef[]>(template.stages);
+  const [autoRecoverStale, setAutoRecover] = useState(template.autoRecoverStale);
   const [open, setOpen] = useState<number | null>(null);
   const set = (i: number, patch: Partial<WorkflowStageDef>) => setStages(stages.map((s, j) => (j === i ? { ...s, ...patch } : s)));
   const move = (i: number, d: -1 | 1) => {
@@ -376,6 +383,10 @@ function TemplateEditor({
       <label>
         Описание
         <textarea rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
+      </label>
+      <label className="check small">
+        <input type="checkbox" checked={autoRecoverStale} onChange={(e) => setAutoRecover(e.target.checked)} />
+        автовосстановление: после утверждения исправленных входов зависимые устаревшие этапы перезапускаются автоматически, по порядку
       </label>
       <div className="small muted">Этапы выполняются по порядку. Предметные требования (стиль, формат, платформа) задавайте в профиле проекта.</div>
       {stages.map((s, i) => (
@@ -465,7 +476,7 @@ function TemplateEditor({
         <button className="small" onClick={() => (setStages([...stages, blankStage(stages.length)]), setOpen(stages.length))}>
           + Этап
         </button>
-        <button className="primary" onClick={() => onSave({ name, description, stages: stages.map((s) => ({ ...s, outputs: s.outputs.map((o) => o.trim()).filter(Boolean) })) })}>
+        <button className="primary" onClick={() => onSave({ name, description, autoRecoverStale, stages: stages.map((s) => ({ ...s, outputs: s.outputs.map((o) => o.trim()).filter(Boolean) })) })}>
           Сохранить
         </button>
       </div>

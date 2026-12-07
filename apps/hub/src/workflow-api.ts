@@ -19,6 +19,7 @@ const templateBody = z.object({
   name: z.string().trim().min(1).max(200),
   description: z.string().max(5000).default(''),
   stages: z.array(stageDef).min(1).max(100),
+  autoRecoverStale: z.boolean().optional(),
 });
 
 export function registerWorkflowRoutes(api: FastifyInstance, store: Store) {
@@ -34,13 +35,17 @@ export function registerWorkflowRoutes(api: FastifyInstance, store: Store) {
   });
   api.post('/workflow-templates/:id/duplicate', async (req) => {
     const t = wf.getTemplate((req.params as any).id);
-    return wf.createTemplate({ name: `${t.name} (копия)`, description: t.description, stages: t.stages });
+    return wf.createTemplate({ name: `${t.name} (копия)`, description: t.description, stages: t.stages, autoRecoverStale: t.autoRecoverStale });
   });
 
   // ---- project workflow
   api.post('/projects/:id/workflow', async (req) => {
     const { templateId } = z.object({ templateId: z.string() }).parse(req.body);
     return wf.createRun((req.params as any).id, templateId);
+  });
+  api.post('/projects/:id/workflow/auto-recover', async (req) => {
+    const { enabled } = z.object({ enabled: z.boolean() }).parse(req.body);
+    return wf.setAutoRecover((req.params as any).id, enabled);
   });
   api.post('/projects/:id/workflow/:action', async (req) => {
     const p = req.params as any;

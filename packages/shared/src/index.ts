@@ -138,6 +138,8 @@ export interface Task {
   pausedReason: string;
   /** Workflow stage this task belongs to (set automatically while a stage runs). */
   stageId: string | null;
+  /** Attempt of the stage the task was created in (idempotency is scoped to it). */
+  stageAttempt: number | null;
   /** Production: the exact artifact versions submitted for review (set by submit_for_review). */
   artifactVersions: ArtifactRef[];
   createdAt: string;
@@ -436,6 +438,8 @@ export interface WorkflowTemplate {
   stages: WorkflowStageDef[];
   /** Incremented on every edit; runs keep the version they were created from. */
   version: number;
+  /** After corrected inputs are approved, STALE dependent stages restart automatically (in order). */
+  autoRecoverStale: boolean;
   /** Built-in templates (e.g. "media-production") — still editable. */
   builtinKey: string | null;
   createdAt: string;
@@ -490,6 +494,8 @@ export interface WorkflowRun {
   /** Frozen copy of the template stages taken when the run was created. */
   stages: WorkflowStageDef[];
   status: RunStatus;
+  /** Copied from the template; can be toggled per run. */
+  autoRecoverStale: boolean;
   currentIndex: number;
   reason: string;
   createdAt: string;

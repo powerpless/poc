@@ -157,6 +157,7 @@ const toTask = (r: Row): Task => ({
   deliverables: parseList(r.deliverables),
   submissions: r.submissions ?? 0,
   stageId: r.stage_id ?? null,
+  stageAttempt: r.stage_attempt ?? null,
   pausedReason: r.paused_reason ?? '',
   artifactVersions: parseRefs(r.artifact_versions),
   createdAt: r.created_at,
@@ -635,24 +636,26 @@ export class Store {
     return task;
   }
 
-  createTask(projectId: string, by: string, title: string, description: string, assignee?: string): Task {
+  createTask(projectId: string, by: string, title: string, description: string, assignee?: string, requestId?: string | null): Task {
     const p = this.getProject(projectId);
     const to = assignee ?? this.executorOf(projectId).name;
     this.getAgent(projectId, to);
     // With a running workflow, tasks belong to the current stage (and cannot be created while it waits).
     const stageId = this.workflow.stageForNewTask(projectId);
+    const stageAttempt = stageId ? this.workflow.stageAttempt(stageId) : null;
     if (stageId) {
-      const dup = this.workflow.duplicateTask(stageId, title);
-      if (dup) return dup; // retried/duplicated create_task: keep the existing open task
+      // Idempotency scoped to stage + attempt (a new attempt always allows new tasks with the same title).
+      const dup = this.workflow.duplicateTask(stageId, title, requestId);
+      if (dup) return dup;
     }
     const status: TaskStatus = p.autonomy === 'manual' ? 'proposed' : 'todo';
     const id = shortId('t');
     this.db
       .prepare(
-        `INSERT INTO tasks (id, project_id, title, description, status, assignee, created_by, stage_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO tasks (id, project_id, title, description, status, assignee, created_by, stage_id, stage_attempt, request_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, projectId, title, description, status, to, by, stageId, now(), now());
+      .run(id, projectId, title, description, status, to, by, stageId, stageAttempt, requestId ?? null, now(), now());
     const task = this.getTask(projectId, id);
     this.emit({ type: 'task.updated', projectId, task });
     if (status === 'proposed') {
@@ -701,9 +704,14 @@ export class Store {
         : `Branch: ${agentBranch(agent)}${deliverables.length ? `\nFiles:\n${deliverables.map((d) => `- ${d}`).join('\n')}` : ''}`;
     // Workflow stage without "review by the other agent": the submitted result is accepted as is.
     if (t.stageId && !this.workflow.stageDef(t.stageId).requiresReview) {
+      const merging = this.patchTask(projectId, id, { status: 'merge_pending' });
+      if (this.workflow.humanAcceptsTask(merging, p.autonomy)) {
+        // manual mode, stage without a gate: the human accepts each result (no agent review on this stage).
+        this.createApproval(projectId, 'merge', agent, id, p.kind === 'production' ? `Accept result of "${t.title}"` : `Merge "${t.title}" into ${p.baseBranch}`, `${where}\n\n${summary}`, merging.artifactVersions);
+        return merging;
+      }
       this.postMessage(projectId, SYSTEM, null, `Task "${t.title}" submitted — the workflow stage does not require review, result accepted.`, id, false);
       if (p.kind === 'production') return this.acceptTask(projectId, id, false);
-      const merging = this.patchTask(projectId, id, { status: 'merge_pending' });
       this.requestMerge(projectId, merging);
       return merging;
     }
@@ -790,7 +798,8 @@ export class Store {
 
     if (decision === 'APPROVED') {
       const task = this.patchTask(projectId, id, { status: 'merge_pending', review_notes: notes });
-      const needsHuman = p.autonomy === 'manual' || p.autonomy === 'review';
+      // Workflow tasks: human checkpoints come from the workflow (stage gates), see WorkflowEngine.humanAcceptsTask.
+      const needsHuman = this.workflow.humanAcceptsTask(t, p.autonomy) ?? (p.autonomy === 'manual' || p.autonomy === 'review');
       if (p.kind === 'production') {
         // No git merge: the reviewed result is accepted as is (by the human in manual/review modes).
         if (needsHuman) {

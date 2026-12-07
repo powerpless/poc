@@ -299,4 +299,11 @@ function migrate(db: DatabaseSync) {
   // Workflow: tasks belong to a stage; stage approval gates point at their stage.
   add('tasks', 'stage_id', 'TEXT');
   add('approvals', 'stage_id', 'TEXT');
+  // Workflow corrections: automatic recovery of STALE dependents; task idempotency per stage attempt.
+  add('workflow_templates', 'auto_recover', 'INTEGER NOT NULL DEFAULT 0');
+  add('workflow_runs', 'auto_recover', 'INTEGER NOT NULL DEFAULT 0');
+  add('workflow_templates', 'builtin_rev', 'INTEGER NOT NULL DEFAULT 1');
+  add('workflow_templates', 'user_edited', 'INTEGER NOT NULL DEFAULT 0');
+  add('tasks', 'stage_attempt', 'INTEGER');
+  add('tasks', 'request_id', 'TEXT');
 }

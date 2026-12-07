@@ -9,6 +9,7 @@ import {
   HUMAN,
   SYSTEM,
   type ArtifactRef,
+  type Autonomy,
   type Role,
   type StageOption,
   type StageStatus,
@@ -21,6 +22,9 @@ import {
   type WorkflowTemplate,
 } from '@agent-hub/shared';
 import { MEDIA_PRODUCTION } from './builtin-templates.ts';
+import { ARTIFACT_TYPES } from '@agent-hub/shared';
+
+const ARTIFACT_TYPE_SET = new Set<string>(ARTIFACT_TYPES);
 import { HubError, type Store } from './store.ts';
 
 type Row = Record<string, any>;
@@ -47,6 +51,7 @@ const toTemplate = (r: Row): WorkflowTemplate => ({
   stages: json<WorkflowStageDef[]>(r.stages, []),
   version: r.version,
   builtinKey: r.builtin_key ?? null,
+  autoRecoverStale: !!r.auto_recover,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });
@@ -59,6 +64,7 @@ const toRun = (r: Row): WorkflowRun => ({
   stages: json<WorkflowStageDef[]>(r.stages_snapshot, []),
   status: r.status,
   currentIndex: r.current_index,
+  autoRecoverStale: !!r.auto_recover,
   reason: r.reason,
   createdAt: r.created_at,
   updatedAt: r.updated_at,
@@ -123,11 +129,27 @@ export class WorkflowEngine {
   }
 
   // ------------------------------------------------------------- templates
+  /** Seed the built-in template; upgrade it to a newer built-in revision unless the user has edited it. */
   private ensureBuiltins() {
-    if (this.db.prepare('SELECT 1 FROM workflow_templates WHERE builtin_key = ?').get(MEDIA_PRODUCTION.key)) return;
-    this.db
-      .prepare('INSERT INTO workflow_templates (id, name, description, stages, version, builtin_key, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?)')
-      .run(newId('wft'), MEDIA_PRODUCTION.name, MEDIA_PRODUCTION.description, JSON.stringify(normalizeStages(MEDIA_PRODUCTION.stages)), MEDIA_PRODUCTION.key, now(), now());
+    const M = MEDIA_PRODUCTION;
+    const stages = JSON.stringify(normalizeStages(M.stages));
+    const row = this.db.prepare('SELECT id, builtin_rev, user_edited FROM workflow_templates WHERE builtin_key = ?').get(M.key) as
+      | { id: string; builtin_rev: number; user_edited: number }
+      | undefined;
+    if (!row) {
+      this.db
+        .prepare(
+          'INSERT INTO workflow_templates (id, name, description, stages, version, builtin_key, builtin_rev, auto_recover, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?)',
+        )
+        .run(newId('wft'), M.name, M.description, stages, M.key, M.revision, M.autoRecoverStale ? 1 : 0, now(), now());
+      return;
+    }
+    if (!row.user_edited && row.builtin_rev < M.revision) {
+      // Runs keep their frozen copies; only new workflows get the new definition (as a new template version).
+      this.db
+        .prepare('UPDATE workflow_templates SET description = ?, stages = ?, auto_recover = ?, builtin_rev = ?, version = version + 1, updated_at = ? WHERE id = ?')
+        .run(M.description, stages, M.autoRecoverStale ? 1 : 0, M.revision, now(), row.id);
+    }
   }
 
   listTemplates(): WorkflowTemplate[] {
@@ -140,22 +162,22 @@ export class WorkflowEngine {
     return toTemplate(r);
   }
 
-  createTemplate(input: { name: string; description?: string; stages: WorkflowStageDef[] }): WorkflowTemplate {
+  createTemplate(input: { name: string; description?: string; stages: WorkflowStageDef[]; autoRecoverStale?: boolean }): WorkflowTemplate {
     const id = newId('wft');
     this.db
-      .prepare('INSERT INTO workflow_templates (id, name, description, stages, version, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)')
-      .run(id, input.name, input.description ?? '', JSON.stringify(normalizeStages(input.stages)), now(), now());
+      .prepare('INSERT INTO workflow_templates (id, name, description, stages, version, auto_recover, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?)')
+      .run(id, input.name, input.description ?? '', JSON.stringify(normalizeStages(input.stages)), input.autoRecoverStale ? 1 : 0, now(), now());
     this.store.notify({ type: 'templates.updated' });
     return this.getTemplate(id);
   }
 
   /** Every edit bumps the version. Running workflows keep their frozen copy. */
-  updateTemplate(id: string, patch: { name?: string; description?: string; stages?: WorkflowStageDef[] }): WorkflowTemplate {
+  updateTemplate(id: string, patch: { name?: string; description?: string; stages?: WorkflowStageDef[]; autoRecoverStale?: boolean }): WorkflowTemplate {
     const t = this.getTemplate(id);
     const stages = patch.stages ? normalizeStages(patch.stages) : t.stages;
     this.db
-      .prepare('UPDATE workflow_templates SET name = ?, description = ?, stages = ?, version = version + 1, updated_at = ? WHERE id = ?')
-      .run(patch.name ?? t.name, patch.description ?? t.description, JSON.stringify(stages), now(), id);
+      .prepare('UPDATE workflow_templates SET name = ?, description = ?, stages = ?, auto_recover = ?, user_edited = 1, version = version + 1, updated_at = ? WHERE id = ?')
+      .run(patch.name ?? t.name, patch.description ?? t.description, JSON.stringify(stages), (patch.autoRecoverStale ?? t.autoRecoverStale) ? 1 : 0, now(), id);
     this.store.notify({ type: 'templates.updated' });
     return this.getTemplate(id);
   }
@@ -214,10 +236,10 @@ export class WorkflowEngine {
     try {
       this.db
         .prepare(
-          `INSERT INTO workflow_runs (id, project_id, template_id, template_name, template_version, stages_snapshot, status, current_index, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, ?)`,
+          `INSERT INTO workflow_runs (id, project_id, template_id, template_name, template_version, stages_snapshot, status, current_index, auto_recover, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, ?, ?)`,
         )
-        .run(id, projectId, t.id, t.name, t.version, JSON.stringify(t.stages), now(), now());
+        .run(id, projectId, t.id, t.name, t.version, JSON.stringify(t.stages), t.autoRecoverStale ? 1 : 0, now(), now());
       t.stages.forEach((s, i) =>
         this.db
           .prepare("INSERT INTO workflow_stages (id, run_id, project_id, idx, key, name, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?)")
@@ -256,8 +278,14 @@ export class WorkflowEngine {
     const s = this.activeState(projectId);
     if (!s || s.run.status !== 'PAUSED') throw new HubError('workflow is not paused', 409);
     const blocked = s.stages.find((x) => ['STALE', 'FAILED'].includes(x.status));
-    if (blocked) throw new HubError(`этап «${blocked.name}» в состоянии ${blocked.status} — перезапустите его`, 409);
+    if (blocked && !(blocked.status === 'STALE' && s.run.autoRecoverStale)) throw new HubError(`этап «${blocked.name}» в состоянии ${blocked.status} — перезапустите его`, 409);
     this.setRun(s.run.id, { status: 'RUNNING', reason: '' });
+    if (blocked && !s.stages.some((x) => ACTIVE_STAGE.includes(x.status) || x.status === 'PAUSED' || x.status === 'WAITING_APPROVAL')) {
+      // Auto-recovery: continue with the earliest STALE stage.
+      if (this.store.getProject(projectId).status !== 'running') this.store.updateProject(projectId, { status: 'running' });
+      this.advance(projectId);
+      return this.state(projectId)!;
+    }
     for (const st of s.stages.filter((x) => x.status === 'PAUSED')) this.setStage(st.id, { status: 'RUNNING', reason: '' });
     this.changed(projectId);
     if (this.store.getProject(projectId).status !== 'running') this.store.updateProject(projectId, { status: 'running' });
@@ -326,11 +354,58 @@ export class WorkflowEngine {
     return cur.id;
   }
 
-  /** Existing open task of the stage with the same title (prevents duplicate tasks on retries). */
-  duplicateTask(stageId: string, title: string): Task | null {
+  /** Current attempt of a stage (tasks record it; idempotency is scoped to it). */
+  stageAttempt(stageId: string): number {
+    return this.getStage(stageId).attempt;
+  }
+
+  /**
+   * Idempotency of create_task, scoped to the execution context (stage + attempt):
+   * - the same request_id within the same attempt returns the task it created (retried call);
+   * - without request_id, an identical title returns the still-open task of the same attempt.
+   * A new attempt (changes requested / stale re-run) or a finished task never blocks a new task.
+   */
+  duplicateTask(stageId: string, title: string, requestId?: string | null): Task | null {
     const st = this.getStage(stageId);
+    const inAttempt = this.stageTasks(st).filter((t) => t.stageAttempt === st.attempt);
+    if (requestId) {
+      const same = this.db.prepare('SELECT id FROM tasks WHERE stage_id = ? AND stage_attempt = ? AND request_id = ?').get(st.id, st.attempt, requestId) as { id: string } | undefined;
+      return same ? (inAttempt.find((t) => t.id === same.id) ?? null) : null;
+    }
     const norm = title.trim().toLowerCase();
-    return this.stageTasks(st).find((t) => t.status !== 'cancelled' && t.status !== 'done' && t.title.trim().toLowerCase() === norm) ?? null;
+    return inAttempt.find((t) => !['cancelled', 'done'].includes(t.status) && t.title.trim().toLowerCase() === norm) ?? null;
+  }
+
+  /**
+   * Autonomy × workflow. Returns null for tasks outside a workflow (global rules apply). Inside a workflow
+   * the human checkpoints are the stage gates, so no autonomy mode adds or removes them:
+   * - stage with a user gate → no per-task human acceptance (the gate covers the same versions);
+   * - stage without a gate → per-task human acceptance only in "manual"; review/auto/bypass leave
+   *   the check to the agents, as configured in the template.
+   * Gates themselves are never auto-resolved (in any mode) and cannot be resolved by agents.
+   */
+  humanAcceptsTask(task: Task, autonomy: Autonomy): boolean | null {
+    if (!task.stageId) return null;
+    let def: WorkflowStageDef;
+    try {
+      def = this.stageDef(task.stageId);
+    } catch {
+      return null;
+    }
+    return !def.requiresApproval && autonomy === 'manual';
+  }
+
+  /** Per-run toggle of automatic recovery of STALE dependents. */
+  setAutoRecover(projectId: string, on: boolean): WorkflowState {
+    const s = this.activeState(projectId);
+    if (!s) throw new HubError('no active workflow', 404);
+    this.db.prepare('UPDATE workflow_runs SET auto_recover = ?, updated_at = ? WHERE id = ?').run(on ? 1 : 0, now(), s.run.id);
+    this.changed(projectId);
+    if (on && s.run.status === 'PAUSED') {
+      const blocked = s.stages.find((x) => ['STALE', 'FAILED'].includes(x.status));
+      if (blocked?.status === 'STALE') return this.resume(projectId);
+    }
+    return this.state(projectId)!;
   }
 
   stageDef(stageId: string): WorkflowStageDef {
@@ -355,8 +430,14 @@ export class WorkflowEngine {
     }
   }
 
-  /** Is the stage's work done according to the backend rules? Returns the problem, or null. */
+  /**
+   * Is the stage's work done according to the backend rules? Returns the problem, or null.
+   * Finished tasks alone are not enough: the inputs must be approved and current, every required output
+   * of the stage configuration must be present as a reviewed artifact at its latest version.
+   */
   private readiness(stage: WorkflowStage, def: WorkflowStageDef): string | null {
+    const inputProblem = this.inputsProblem(stage, def);
+    if (inputProblem) return inputProblem;
     if (def.role === 'architect') return null;
     const tasks = this.stageTasks(stage);
     const open = tasks.filter((t) => OPEN_TASK.includes(t.status));
@@ -372,7 +453,74 @@ export class WorkflowEngine {
       const unreviewed = done.filter((t) => !reviews.some((r) => r.taskId === t.id && r.decision === 'APPROVED'));
       if (unreviewed.length) return `results without an approving review: ${unreviewed.map((t) => t.id).join(', ')}`;
     }
+    const outputs = this.stageOutputs(stage);
+    // Outputs must be current: a newer (unreviewed) version means the accepted one is outdated.
+    for (const r of outputs) {
+      let latest = 0;
+      try {
+        latest = this.store.artifacts.get(r.artifactId).latestVersion;
+      } catch {
+        return `output artifact ${r.artifactId} no longer exists`;
+      }
+      if (latest !== r.version) return `output ${r.path ?? r.artifactId}: accepted v${r.version}, but v${latest} exists and was not reviewed — submit it for review first`;
+    }
+    const missing = this.missingOutputs(def, outputs);
+    if (missing.length) return `required outputs missing (from the stage configuration): ${missing.join('; ')}`;
     return null;
+  }
+
+  /** Inputs must come from COMPLETED stages whose approved versions are still current. */
+  private inputsProblem(stage: WorkflowStage, def: WorkflowStageDef): string | null {
+    const all = this.state(stage.projectId)!.stages;
+    for (const key of def.inputStages) {
+      const src = all.find((x) => x.key === key);
+      if (!src) continue;
+      if (src.status !== 'COMPLETED') return `input stage "${src.name}" is ${src.status}, not approved`;
+      for (const r of src.approvedVersions) {
+        let latest = 0;
+        try {
+          latest = this.store.artifacts.get(r.artifactId).latestVersion;
+        } catch {
+          continue;
+        }
+        if (latest !== r.version) return `input ${r.path ?? r.artifactId} from "${src.name}" changed (approved v${r.version}, now v${latest})`;
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Required outputs from the stage configuration. Each output line may name an artifact type and/or a
+   * path — "SCRIPT: script/script.md — …", "IMAGE / OTHER: assets/… — …", "VIDEO: render/final.*".
+   * A path must match an accepted output (… or * = any suffix); a type-only line needs an output of
+   * one of the types. Lines marked "(optional)" / "(необязательно)" and free-text lines are not enforced.
+   */
+  private missingOutputs(def: WorkflowStageDef, outputs: ArtifactRef[]): string[] {
+    const missing: string[] = [];
+    const typed = outputs.map((r) => {
+      let type = '';
+      try {
+        type = this.store.artifacts.get(r.artifactId).type;
+      } catch {}
+      return { path: (r.path ?? '').toLowerCase(), type };
+    });
+    for (const line of def.outputs) {
+      if (/\((optional|необязательно)\)/i.test(line)) continue;
+      const m = line.match(/^\s*([A-Z_]+(?:\s*\/\s*[A-Z_]+)*)\s*:\s*(.*)$/);
+      if (!m) continue; // free text — informational
+      const types = m[1].split('/').map((x) => x.trim()).filter((x) => (ARTIFACT_TYPE_SET as Set<string>).has(x));
+      if (!types.length) continue;
+      const token = m[2].trim().split(/\s+/)[0] ?? '';
+      const isPath = /[\/.]/.test(token) && !/^\(/.test(token);
+      if (isPath) {
+        const pat = token.toLowerCase().replace(/[.+^${}()|[\]\\]/g, (c) => (c === '.' ? '\\.' : '\\' + c)).replace(/(…|\\\.\\\.\\\.|\*)/g, '.*');
+        const re = new RegExp(`^${pat}$`);
+        if (!typed.some((o) => re.test(o.path))) missing.push(`${token} (${types.join('/')})`);
+      } else if (!typed.some((o) => types.includes(o.type))) {
+        missing.push(`an artifact of type ${types.join(' or ')}`);
+      }
+    }
+    return missing;
   }
 
   /**
@@ -445,6 +593,15 @@ export class WorkflowEngine {
     const s = this.activeState(projectId);
     if (!s || s.run.status !== 'RUNNING') return;
     const blocked = s.stages.find((x) => ['STALE', 'FAILED'].includes(x.status));
+    if (blocked && blocked.status === 'STALE' && s.run.autoRecoverStale) {
+      // Automatic recovery: re-run STALE stages one by one, in order. Each re-run goes through the normal
+      // tasks, review and (if configured) the user gate; independent (non-STALE) stages are not touched.
+      const why = `automatic recovery — ${blocked.reason || 'inputs changed'}`;
+      this.setStage(blocked.id, { status: 'PENDING' });
+      this.store.postMessage(projectId, SYSTEM, HUMAN, `↻ Автовосстановление: перезапуск устаревшего этапа «${blocked.name}» (${blocked.reason || 'изменились входные материалы'}).`, null, false);
+      this.startStage(this.getStage(blocked.id), why);
+      return;
+    }
     if (blocked) {
       this.setRun(s.run.id, { status: 'PAUSED', current_index: blocked.index, reason: `этап «${blocked.name}» требует перезапуска (${blocked.status})` });
       this.changed(projectId);
@@ -542,6 +699,23 @@ export class WorkflowEngine {
       this.markStale(st, own ? `утверждённый материал изменён: ${ref?.path ?? artifactId} → v${version}` : `изменились входные материалы (этап «${sources[0].name}»)`);
       for (const t of this.stageTasks(st)) if (['todo', 'in_progress'].includes(t.status) && !own) this.store.cancelTask(projectId, t.id);
       first ??= st;
+    }
+    if (first && s.run.autoRecoverStale) {
+      // Automatic recovery: the changed input is re-checked first (review + its gate, if any); dependents
+      // follow automatically once it is approved. A still-active independent stage finishes first.
+      const now2 = this.state(projectId)!;
+      const busy = now2.stages.some((x) => ACTIVE_STAGE.includes(x.status) || x.status === 'WAITING_APPROVAL');
+      this.store.postMessage(
+        projectId,
+        SYSTEM,
+        HUMAN,
+        `⚠ Изменён утверждённый материал (${ref?.path ?? artifactId} v${version}). Этапы «${now2.stages.filter((x) => x.status === 'STALE').map((x) => x.name).join('», «')}» помечены STALE и будут перепроверены автоматически по порядку (с ревью и согласованиями).`,
+        null,
+        false,
+      );
+      if (now2.run.status === 'RUNNING' && !busy) this.advance(projectId);
+      else this.changed(projectId);
+      return;
     }
     if (first) {
       this.setRun(s.run.id, { status: 'PAUSED', current_index: first.index, reason: `изменены утверждённые материалы — этап «${first.name}» и зависимые требуют повторной проверки` });

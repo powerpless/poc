@@ -13,11 +13,17 @@ const stage = (s: Partial<WorkflowStageDef> & Pick<WorkflowStageDef, 'key' | 'na
   ...s,
 });
 
-export const MEDIA_PRODUCTION: { key: string; name: string; description: string; stages: WorkflowStageDef[] } = {
+/**
+ * revision: bumped when the built-in definition changes. An untouched built-in template (never edited by
+ * the user) is upgraded to the new revision; user-edited copies are left alone.
+ */
+export const MEDIA_PRODUCTION: { key: string; revision: number; name: string; description: string; autoRecoverStale: boolean; stages: WorkflowStageDef[] } = {
   key: 'media-production',
+  revision: 2,
+  autoRecoverStale: true,
   name: 'Media Production',
   description:
-    'Универсальный процесс производства медиа: от концепции до экспорта. Требования к каналу, стилю, форматам и платформе задаются профилем проекта.',
+    'Универсальный процесс производства медиа: от концепции до экспорта. Пользователь согласует три точки — концепцию, сценарий вместе с раскадровкой и финальный рендер; остальное проверяют агенты. Требования к каналу, стилю, форматам и платформе задаются профилем проекта.',
   stages: [
     stage({
       key: 'concept',
@@ -46,15 +52,15 @@ export const MEDIA_PRODUCTION: { key: string; name: string; description: string;
       inputStages: ['concept', 'research'],
       outputs: ['SCRIPT: script/script.md'],
       acceptanceCriteria: 'Сценарий соответствует концепции, опирается на исследование, укладывается в требования профиля по длительности и тону.',
-      requiresApproval: true,
     }),
     stage({
       key: 'storyboard',
       name: 'Storyboarding',
-      description: 'Разбить сценарий на сцены и кадры.',
+      description: 'Разбить сценарий на сцены и кадры и определить визуальную концепцию. Точка согласования: пользователь утверждает сценарий и визуальную концепцию вместе.',
       inputStages: ['script'],
-      outputs: ['STORYBOARD: storyboard/storyboard.md — сцены, кадры, тайминг'],
-      acceptanceCriteria: 'Каждая часть сценария покрыта сценами; тайминг согласован со сценарием.',
+      instructions: 'Раскадровка опирается на утверждённый агентами сценарий; опиши визуальную концепцию (стиль, композиция, цвета) в рамках требований профиля. В итоге этапа перечисли версию сценария, на которой построена раскадровка.',
+      outputs: ['STORYBOARD: storyboard/storyboard.md — сцены, кадры, тайминг, визуальная концепция'],
+      acceptanceCriteria: 'Каждая часть сценария покрыта сценами; тайминг согласован со сценарием; визуальная концепция описана.',
       requiresApproval: true,
     }),
     stage({
@@ -99,7 +105,6 @@ export const MEDIA_PRODUCTION: { key: string; name: string; description: string;
       outputs: ['REPORT: QA-отчёт (текст результата этапа)'],
       acceptanceCriteria: 'Все критерии качества профиля проверены; блокирующих проблем нет.',
       requiresReview: false,
-      requiresApproval: true,
     }),
     stage({
       key: 'final',
@@ -125,7 +130,6 @@ export const MEDIA_PRODUCTION: { key: string; name: string; description: string;
       inputStages: ['final', 'metadata'],
       outputs: ['OTHER: export/… — итоговый пакет', 'REPORT: export/manifest.md — состав пакета'],
       acceptanceCriteria: 'Пакет содержит все утверждённые материалы в форматах, требуемых профилем.',
-      requiresApproval: true,
     }),
   ],
 };

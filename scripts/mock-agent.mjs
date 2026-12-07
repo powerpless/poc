@@ -53,6 +53,7 @@ function parseTasks(text) {
 
 const ctx = (await tool('get_context')).text;
 const scenario = ctx.match(/\[scenario:([\w-]+)\]/)?.[1] ?? 'fix-once';
+if (ctx.includes('[noop]')) process.exit(0); // tests drive the agents' tools directly
 await tool('read_inbox');
 const tasks = parseTasks((await tool('list_tasks')).text);
 const wfText = (await tool('get_workflow')).text;
@@ -159,23 +160,39 @@ if (ROLE === 'architect' && WORKFLOW) {
     await tool('claim_task', { taskId: t.id });
     const reviews = (await tool('get_reviews', { taskId: t.id })).text;
     const fixes = (reviews.match(/"CHANGES_REQUESTED"/g) ?? []).length;
-    const rel = WORKFLOW ? `docs/${t.id}.md` : 'docs/slogan.md';
-    const file = join(cwd, ...rel.split('/'));
-    mkdirSync(dirname(file), { recursive: true });
-    writeFileSync(file, fixes === 0 ? `Слоган v1\nБодрое утро\n` : `Слоган v${fixes + 1}\nБодрое утро с кофе\n`);
+    // Workflow: produce the outputs required by the stage configuration ("TYPE: path — …").
+    const outs = [];
+    if (WORKFLOW) {
+      const line = (await tool('get_workflow')).text.match(/^Expected outputs: (.*)$/m)?.[1] ?? '';
+      for (const o of line.split('; ')) {
+        const m = o.match(/^\s*([A-Z_]+)(?:\s*\/\s*[A-Z_]+)*\s*:\s*(\S+)/);
+        if (!m || (ctx.includes('[skip-outputs]') && fixes === 0)) continue;
+        const isPath = /[\/.]/.test(m[2]);
+        outs.push({ type: m[1], rel: isPath ? m[2].replace(/…|\*/g, (c) => (c === '*' ? 'txt' : 'item.txt')) : `docs/${t.id}.md` });
+      }
+      if (!outs.length) outs.push({ type: 'TEXT', rel: `docs/${t.id}.md` });
+    } else outs.push({ type: 'TEXT', rel: 'docs/slogan.md' });
+    const rel = outs[0].rel;
+    for (const o of outs) {
+      const file = join(cwd, ...o.rel.split('/'));
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, fixes === 0 ? `Слоган v1\nБодрое утро\n${WORKFLOW ? t.id : ''}\n` : `Слоган v${fixes + 1}\nБодрое утро с кофе\n${WORKFLOW ? t.id : ''}\n`);
+    }
     if (KIND === 'production') {
-      const arts = (await tool('list_artifacts')).text;
-      const existing = arts.split('\n').find((l) => l.includes(` — ${rel}`))?.match(/^(art_\w+)/)?.[1];
-      const r = existing
-        ? await tool('create_artifact_version', { artifactId: existing, note: `fix ${fixes}`, taskId: t.id })
-        : await tool('register_artifact', { path: rel, type: 'TEXT', name: WORKFLOW ? t.title : 'Слоган', taskId: t.id });
-      act(`${existing ? 'create_artifact_version' : 'register_artifact'}: ${r.text}`);
+      for (const o of outs) {
+        const arts = (await tool('list_artifacts')).text;
+        const existing = arts.split('\n').find((l) => l.includes(` — ${o.rel} `))?.match(/^(art_\w+)/)?.[1];
+        const r = existing
+          ? await tool('create_artifact_version', { artifactId: existing, note: `fix ${fixes}`, taskId: t.id })
+          : await tool('register_artifact', { path: o.rel, type: o.type, name: WORKFLOW ? `${t.title} ${o.rel}` : 'Слоган', taskId: t.id });
+        act(`${existing ? 'create_artifact_version' : 'register_artifact'}: ${r.text}`);
+      }
     } else {
       execFileSync('git', ['add', '-A'], { cwd });
       execFileSync('git', ['-c', 'user.name=mock', '-c', 'user.email=mock@x', 'commit', '-m', t.title], { cwd });
       act('git commit');
     }
-    const s = await tool('submit_for_review', { taskId: t.id, summary: `Сделано (исправлений учтено: ${fixes}).`, files: [rel] });
+    const s = await tool('submit_for_review', { taskId: t.id, summary: `Сделано (исправлений учтено: ${fixes}).`, files: outs.map((o) => o.rel) });
     act(`submit_for_review: ${s.isError ? 'ERROR ' : ''}${s.text}`);
     if (scenario === 'self-approve') {
       const self = await tool('review_task', { taskId: t.id, decision: 'APPROVED', assessment: 'self' });

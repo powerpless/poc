@@ -382,11 +382,16 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
           title: z.string().min(3),
           description: z.string().min(1),
           assignee: z.string().optional(),
+          request_id: z
+            .string()
+            .max(100)
+            .optional()
+            .describe('Optional idempotency key: repeating the call with the same request_id in the same workflow stage attempt returns the task created first'),
         },
       },
-      ({ title, description, assignee }) =>
+      ({ title, description, assignee, request_id }) =>
         guard(() => {
-          const t = store.createTask(pid, agent.name, title, description, assignee);
+          const t = store.createTask(pid, agent.name, title, description, assignee, request_id);
           return `Created ${t.id} [${t.status}].`;
         }),
     );

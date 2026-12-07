@@ -126,7 +126,7 @@ function workflowSection(c: AgentContextBundle, role: Role): string {
     role === 'architect'
       ? st.role === 'architect'
         ? 'This stage is produced by you: write the stage result and call complete_stage with result_text (and options, if the user should choose between variants).'
-        : 'Plan this stage: create the tasks needed to produce the expected outputs (they are linked to the stage automatically). Review submissions as usual. When every task of the stage is accepted and the acceptance criteria are met, call complete_stage with a short summary (offer options if the user should choose between variants). Do not create tasks for later stages.'
+        : 'Plan this stage: create the tasks needed to produce the expected outputs (they are linked to the stage automatically). Review submissions as usual. When every task of the stage is accepted, every expected output ("TYPE: path") exists as a reviewed artifact at its latest version and the acceptance criteria are met, call complete_stage with a short summary (offer options if the user should choose between variants). Do not create tasks for later stages.'
       : 'Work only on your tasks of this stage; register outputs as artifacts and submit them for review as usual.';
   return [
     '=== CURRENT WORKFLOW STAGE (priority 2) ===',
