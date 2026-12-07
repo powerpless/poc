@@ -10,6 +10,7 @@ import { createHash } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { RunnerRpc } from './runner-rpc.ts';
 import { registerProfileFileDownload, registerProfileRoutes } from './profiles-api.ts';
+import { registerWorkflowRoutes } from './workflow-api.ts';
 import { ElevenLabs, ElevenLabsError } from '@agent-hub/shared/elevenlabs';
 import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
@@ -136,6 +137,7 @@ app.register(async (api) => {
         repoPath: z.string().default(''),
         kind: z.enum(['development', 'production']).default('development'),
         profileId: z.string().nullish(),
+        workflowTemplateId: z.string().nullish(),
         repoUrl: repoUrlSchema.default(''),
         autoPush: z.boolean().default(false),
         baseBranch: branchSchema.default('main'),
@@ -370,6 +372,7 @@ app.register(async (api) => {
 
   // ---- profiles & knowledge base
   registerProfileRoutes(api, store, PROFILE_DIR);
+  registerWorkflowRoutes(api, store);
 
   // ---- artifacts
   api.get('/projects/:id/artifacts', async (req) => {

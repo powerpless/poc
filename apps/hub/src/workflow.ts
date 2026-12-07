@@ -1,0 +1,624 @@
+// Workflow engine: sequential stages on top of the existing tasks, review cycle, artifacts and approvals.
+// All transitions are made here (backend), never by plain agent messages:
+//   stage RUNNING → (tasks via the normal task/review cycle) → architect calls complete_stage, which is
+//   accepted only when the stage's criteria are met → WAITING_APPROVAL (gate) or COMPLETED → next stage.
+// A run keeps a frozen copy of its template, so editing the template never changes a running workflow.
+import { randomUUID } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  HUMAN,
+  SYSTEM,
+  type ArtifactRef,
+  type Role,
+  type StageOption,
+  type StageStatus,
+  type Task,
+  type WorkflowContext,
+  type WorkflowRun,
+  type WorkflowStage,
+  type WorkflowStageDef,
+  type WorkflowState,
+  type WorkflowTemplate,
+} from '@agent-hub/shared';
+import { MEDIA_PRODUCTION } from './builtin-templates.ts';
+import { HubError, type Store } from './store.ts';
+
+type Row = Record<string, any>;
+const now = () => new Date().toISOString();
+const newId = (p: string) => `${p}_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
+const json = <T>(v: unknown, fallback: T): T => {
+  try {
+    const x = JSON.parse(String(v ?? ''));
+    return (x ?? fallback) as T;
+  } catch {
+    return fallback;
+  }
+};
+
+const OPEN_TASK: Task['status'][] = ['proposed', 'todo', 'in_progress', 'review', 'merge_pending', 'paused'];
+const ACTIVE_STAGE: StageStatus[] = ['RUNNING', 'IN_REVIEW'];
+/** Stages that hold an accepted (or to-be-accepted) result other stages may depend on. */
+const HAS_RESULT: StageStatus[] = ['COMPLETED', 'WAITING_APPROVAL'];
+
+const toTemplate = (r: Row): WorkflowTemplate => ({
+  id: r.id,
+  name: r.name,
+  description: r.description,
+  stages: json<WorkflowStageDef[]>(r.stages, []),
+  version: r.version,
+  builtinKey: r.builtin_key ?? null,
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+});
+const toRun = (r: Row): WorkflowRun => ({
+  id: r.id,
+  projectId: r.project_id,
+  templateId: r.template_id,
+  templateName: r.template_name,
+  templateVersion: r.template_version,
+  stages: json<WorkflowStageDef[]>(r.stages_snapshot, []),
+  status: r.status,
+  currentIndex: r.current_index,
+  reason: r.reason,
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+});
+const toStage = (r: Row): WorkflowStage => ({
+  id: r.id,
+  runId: r.run_id,
+  projectId: r.project_id,
+  index: r.idx,
+  key: r.key,
+  name: r.name,
+  status: r.status,
+  attempt: r.attempt,
+  reason: r.reason,
+  resultText: r.result_text,
+  outputVersions: json<ArtifactRef[]>(r.output_versions, []),
+  approvedVersions: json<ArtifactRef[]>(r.approved_versions, []),
+  options: json<StageOption[]>(r.options, []),
+  chosenOption: r.chosen_option ?? null,
+  comment: r.comment,
+  startedAt: r.started_at ?? null,
+  completedAt: r.completed_at ?? null,
+  updatedAt: r.updated_at,
+});
+
+/** Normalize/validate template stages: unique keys, dependencies only on earlier stages (default: previous). */
+export function normalizeStages(stages: WorkflowStageDef[]): WorkflowStageDef[] {
+  if (!stages.length) throw new HubError('a workflow needs at least one stage');
+  const seen = new Set<string>();
+  return stages.map((s, i) => {
+    const key = (s.key || `stage-${i + 1}`).trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-');
+    if (seen.has(key)) throw new HubError(`duplicate stage key "${key}"`);
+    const earlier = new Set(seen);
+    seen.add(key);
+    const inputs = (s.inputStages ?? []).filter((k) => k !== key);
+    for (const k of inputs) if (!earlier.has(k)) throw new HubError(`stage "${key}" depends on "${k}", which is not an earlier stage`);
+    return {
+      key,
+      name: s.name?.trim() || key,
+      description: s.description ?? '',
+      role: s.role === 'architect' ? 'architect' : 'executor',
+      instructions: s.instructions ?? '',
+      inputStages: inputs.length || i === 0 ? inputs : [...earlier].slice(-1),
+      outputs: (s.outputs ?? []).map((o) => o.trim()).filter(Boolean),
+      acceptanceCriteria: s.acceptanceCriteria ?? '',
+      requiresReview: s.role === 'architect' ? false : s.requiresReview !== false,
+      requiresApproval: !!s.requiresApproval,
+    };
+  });
+}
+
+export class WorkflowEngine {
+  constructor(
+    private db: DatabaseSync,
+    private store: Store,
+  ) {
+    this.ensureBuiltins();
+  }
+
+  private changed(projectId: string) {
+    this.store.notify({ type: 'workflow.updated', projectId });
+  }
+
+  // ------------------------------------------------------------- templates
+  private ensureBuiltins() {
+    if (this.db.prepare('SELECT 1 FROM workflow_templates WHERE builtin_key = ?').get(MEDIA_PRODUCTION.key)) return;
+    this.db
+      .prepare('INSERT INTO workflow_templates (id, name, description, stages, version, builtin_key, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?, ?)')
+      .run(newId('wft'), MEDIA_PRODUCTION.name, MEDIA_PRODUCTION.description, JSON.stringify(normalizeStages(MEDIA_PRODUCTION.stages)), MEDIA_PRODUCTION.key, now(), now());
+  }
+
+  listTemplates(): WorkflowTemplate[] {
+    return this.db.prepare('SELECT * FROM workflow_templates ORDER BY builtin_key IS NULL, name').all().map(toTemplate);
+  }
+
+  getTemplate(id: string): WorkflowTemplate {
+    const r = this.db.prepare('SELECT * FROM workflow_templates WHERE id = ?').get(id);
+    if (!r) throw new HubError('workflow template not found', 404);
+    return toTemplate(r);
+  }
+
+  createTemplate(input: { name: string; description?: string; stages: WorkflowStageDef[] }): WorkflowTemplate {
+    const id = newId('wft');
+    this.db
+      .prepare('INSERT INTO workflow_templates (id, name, description, stages, version, created_at, updated_at) VALUES (?, ?, ?, ?, 1, ?, ?)')
+      .run(id, input.name, input.description ?? '', JSON.stringify(normalizeStages(input.stages)), now(), now());
+    this.store.notify({ type: 'templates.updated' });
+    return this.getTemplate(id);
+  }
+
+  /** Every edit bumps the version. Running workflows keep their frozen copy. */
+  updateTemplate(id: string, patch: { name?: string; description?: string; stages?: WorkflowStageDef[] }): WorkflowTemplate {
+    const t = this.getTemplate(id);
+    const stages = patch.stages ? normalizeStages(patch.stages) : t.stages;
+    this.db
+      .prepare('UPDATE workflow_templates SET name = ?, description = ?, stages = ?, version = version + 1, updated_at = ? WHERE id = ?')
+      .run(patch.name ?? t.name, patch.description ?? t.description, JSON.stringify(stages), now(), id);
+    this.store.notify({ type: 'templates.updated' });
+    return this.getTemplate(id);
+  }
+
+  deleteTemplate(id: string) {
+    this.getTemplate(id);
+    this.db.prepare('DELETE FROM workflow_templates WHERE id = ?').run(id);
+    this.store.notify({ type: 'templates.updated' });
+  }
+
+  // ------------------------------------------------------------------ runs
+  /** The project's latest run (one active run per project). */
+  state(projectId: string): WorkflowState | null {
+    const r = this.db.prepare('SELECT * FROM workflow_runs WHERE project_id = ? ORDER BY created_at DESC LIMIT 1').get(projectId);
+    if (!r) return null;
+    const run = toRun(r);
+    return { run, stages: this.db.prepare('SELECT * FROM workflow_stages WHERE run_id = ? ORDER BY idx').all(run.id).map(toStage) };
+  }
+
+  private activeState(projectId: string): WorkflowState | null {
+    const s = this.state(projectId);
+    return s && !['COMPLETED', 'CANCELLED', 'FAILED'].includes(s.run.status) ? s : null;
+  }
+
+  getStage(id: string): WorkflowStage {
+    const r = this.db.prepare('SELECT * FROM workflow_stages WHERE id = ?').get(id);
+    if (!r) throw new HubError('workflow stage not found', 404);
+    return toStage(r);
+  }
+
+  private runOf(stage: WorkflowStage): WorkflowRun {
+    return toRun(this.db.prepare('SELECT * FROM workflow_runs WHERE id = ?').get(stage.runId)!);
+  }
+
+  private defOf(stage: WorkflowStage): WorkflowStageDef {
+    return this.runOf(stage).stages[stage.index];
+  }
+
+  private setStage(id: string, patch: Partial<Record<'status' | 'attempt' | 'reason' | 'result_text' | 'output_versions' | 'approved_versions' | 'options' | 'chosen_option' | 'comment' | 'started_at' | 'completed_at', unknown>>) {
+    for (const [k, v] of Object.entries(patch)) {
+      this.db.prepare(`UPDATE workflow_stages SET ${k} = ?, updated_at = ? WHERE id = ?`).run((typeof v === 'object' && v !== null ? JSON.stringify(v) : v) as any, now(), id);
+    }
+  }
+
+  private setRun(id: string, patch: Partial<Record<'status' | 'current_index' | 'reason', unknown>>) {
+    for (const [k, v] of Object.entries(patch)) this.db.prepare(`UPDATE workflow_runs SET ${k} = ?, updated_at = ? WHERE id = ?`).run(v as any, now(), id);
+  }
+
+  /** Attach a workflow to a project: frozen copy of the template, all stages PENDING. */
+  createRun(projectId: string, templateId: string): WorkflowState {
+    this.store.getProject(projectId);
+    if (this.activeState(projectId)) throw new HubError('the project already has an active workflow', 409);
+    const t = this.getTemplate(templateId);
+    const id = newId('wfr');
+    this.db.exec('BEGIN');
+    try {
+      this.db
+        .prepare(
+          `INSERT INTO workflow_runs (id, project_id, template_id, template_name, template_version, stages_snapshot, status, current_index, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, 'PENDING', 0, ?, ?)`,
+        )
+        .run(id, projectId, t.id, t.name, t.version, JSON.stringify(t.stages), now(), now());
+      t.stages.forEach((s, i) =>
+        this.db
+          .prepare("INSERT INTO workflow_stages (id, run_id, project_id, idx, key, name, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?)")
+          .run(newId('wfs'), id, projectId, i, s.key, s.name, now()),
+      );
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+    this.changed(projectId);
+    return this.state(projectId)!;
+  }
+
+  /** Start a PENDING run: first stage RUNNING, project running, architect woken. */
+  start(projectId: string): WorkflowState {
+    const s = this.state(projectId);
+    if (!s) throw new HubError('the project has no workflow', 404);
+    if (s.run.status !== 'PENDING') throw new HubError(`workflow is ${s.run.status}`, 409);
+    this.setRun(s.run.id, { status: 'RUNNING', reason: '' });
+    if (this.store.getProject(projectId).status !== 'running') this.store.updateProject(projectId, { status: 'running' });
+    this.startStage(this.state(projectId)!.stages[0], 'workflow started');
+    return this.state(projectId)!;
+  }
+
+  pause(projectId: string, reason = 'приостановлено пользователем'): WorkflowState {
+    const s = this.activeState(projectId);
+    if (!s) throw new HubError('no active workflow', 404);
+    this.setRun(s.run.id, { status: 'PAUSED', reason });
+    if (this.store.getProject(projectId).status === 'running') this.store.updateProject(projectId, { status: 'paused' });
+    this.changed(projectId);
+    return this.state(projectId)!;
+  }
+
+  resume(projectId: string): WorkflowState {
+    const s = this.activeState(projectId);
+    if (!s || s.run.status !== 'PAUSED') throw new HubError('workflow is not paused', 409);
+    const blocked = s.stages.find((x) => ['STALE', 'FAILED'].includes(x.status));
+    if (blocked) throw new HubError(`этап «${blocked.name}» в состоянии ${blocked.status} — перезапустите его`, 409);
+    this.setRun(s.run.id, { status: 'RUNNING', reason: '' });
+    for (const st of s.stages.filter((x) => x.status === 'PAUSED')) this.setStage(st.id, { status: 'RUNNING', reason: '' });
+    this.changed(projectId);
+    if (this.store.getProject(projectId).status !== 'running') this.store.updateProject(projectId, { status: 'running' });
+    else this.kick(projectId);
+    return this.state(projectId)!;
+  }
+
+  cancel(projectId: string, reason = 'отменено пользователем'): WorkflowState {
+    const s = this.activeState(projectId);
+    if (!s) throw new HubError('no active workflow', 404);
+    for (const st of s.stages) {
+      if (st.status === 'COMPLETED') continue;
+      this.setStage(st.id, { status: 'CANCELLED', reason });
+      for (const t of this.stageTasks(st)) if (OPEN_TASK.includes(t.status)) this.store.cancelTask(projectId, t.id);
+      this.closeStageApprovals(st, 'rejected', reason);
+    }
+    this.setRun(s.run.id, { status: 'CANCELLED', reason });
+    this.changed(projectId);
+    return this.state(projectId)!;
+  }
+
+  /** Start (or re-start) a stage. A COMPLETED stage is never re-run unless it became STALE. */
+  private startStage(stage: WorkflowStage, why: string, comment = '') {
+    if (stage.status === 'COMPLETED' || stage.status === 'CANCELLED') throw new HubError(`stage "${stage.name}" is ${stage.status} and cannot be started again`, 409);
+    if (ACTIVE_STAGE.includes(stage.status)) return; // already running (idempotent)
+    const run = this.runOf(stage);
+    this.setStage(stage.id, { status: 'RUNNING', attempt: stage.attempt + 1, reason: '', started_at: now(), completed_at: null, ...(comment ? { comment } : {}) });
+    this.setRun(run.id, { current_index: stage.index, status: 'RUNNING', reason: '' });
+    this.changed(stage.projectId);
+    const def = run.stages[stage.index];
+    this.store.wake(
+      stage.projectId,
+      this.store.architectName(stage.projectId),
+      `workflow stage ${stage.index + 1}/${run.stages.length} "${def.name}" ${stage.attempt ? 're-started' : 'started'} (${why})${comment ? ` — user comment: ${comment}` : ''} — ${def.role === 'architect' ? 'produce the stage result and call complete_stage' : 'plan its tasks'}`,
+    );
+  }
+
+  /** User: re-run a STALE / FAILED / PAUSED stage (e.g. after its inputs changed). */
+  restartStage(stageId: string, comment = ''): WorkflowState {
+    const st = this.getStage(stageId);
+    if (!['STALE', 'FAILED', 'PAUSED'].includes(st.status)) throw new HubError(`stage is ${st.status} — only STALE, FAILED or PAUSED stages can be restarted`, 409);
+    const run = this.runOf(st);
+    if (['COMPLETED', 'CANCELLED'].includes(run.status)) throw new HubError(`workflow is ${run.status}`, 409);
+    const earlierBlocked = this.state(st.projectId)!.stages.find((x) => x.index < st.index && ['STALE', 'FAILED'].includes(x.status));
+    if (earlierBlocked) throw new HubError(`сначала перезапустите более ранний этап «${earlierBlocked.name}»`, 409);
+    this.setStage(st.id, { status: 'PENDING' });
+    if (this.store.getProject(st.projectId).status !== 'running') this.store.updateProject(st.projectId, { status: 'running' });
+    this.startStage(this.getStage(st.id), 'restarted by the user', comment);
+    return this.state(st.projectId)!;
+  }
+
+  // --------------------------------------------------------- stage helpers
+  private stageTasks(stage: WorkflowStage): Task[] {
+    return this.store.listTasks(stage.projectId).filter((t) => t.stageId === stage.id);
+  }
+
+  /** The current stage new tasks belong to; throws while the workflow waits / is paused. */
+  stageForNewTask(projectId: string): string | null {
+    const s = this.activeState(projectId);
+    if (!s) return null;
+    const cur = s.stages[s.run.currentIndex];
+    if (s.run.status === 'PENDING') throw new HubError('the workflow has not been started yet', 409);
+    if (s.run.status !== 'RUNNING' || !cur || !ACTIVE_STAGE.includes(cur.status)) {
+      throw new HubError(`no stage is running right now (workflow ${s.run.status}, stage "${cur?.name}" ${cur?.status}) — do not create tasks now`, 409);
+    }
+    return cur.id;
+  }
+
+  /** Existing open task of the stage with the same title (prevents duplicate tasks on retries). */
+  duplicateTask(stageId: string, title: string): Task | null {
+    const st = this.getStage(stageId);
+    const norm = title.trim().toLowerCase();
+    return this.stageTasks(st).find((t) => t.status !== 'cancelled' && t.status !== 'done' && t.title.trim().toLowerCase() === norm) ?? null;
+  }
+
+  stageDef(stageId: string): WorkflowStageDef {
+    return this.defOf(this.getStage(stageId));
+  }
+
+  /** Keep RUNNING / IN_REVIEW in sync with the stage's tasks. */
+  onTaskChanged(task: Task) {
+    if (!task.stageId) return;
+    let st: WorkflowStage;
+    try {
+      st = this.getStage(task.stageId);
+    } catch {
+      return;
+    }
+    if (!ACTIVE_STAGE.includes(st.status)) return;
+    const inReview = this.stageTasks(st).some((t) => t.status === 'review' || t.status === 'merge_pending');
+    const next: StageStatus = inReview ? 'IN_REVIEW' : 'RUNNING';
+    if (next !== st.status) {
+      this.setStage(st.id, { status: next });
+      this.changed(st.projectId);
+    }
+  }
+
+  /** Is the stage's work done according to the backend rules? Returns the problem, or null. */
+  private readiness(stage: WorkflowStage, def: WorkflowStageDef): string | null {
+    if (def.role === 'architect') return null;
+    const tasks = this.stageTasks(stage);
+    const open = tasks.filter((t) => OPEN_TASK.includes(t.status));
+    if (open.length) return `open tasks: ${open.map((t) => `${t.id} [${t.status}]`).join(', ')}`;
+    const done = tasks.filter((t) => t.status === 'done');
+    if (!done.length) return 'no accepted task results for this stage yet — create and complete tasks first';
+    // After a restart (changes requested / stale inputs) old results alone are not enough.
+    if (stage.attempt > 1 && stage.startedAt && !done.some((t) => t.updatedAt >= stage.startedAt!)) {
+      return `the stage was restarted (attempt ${stage.attempt}${stage.comment ? `, user comment: ${stage.comment}` : ''}) — complete at least one task addressing it first`;
+    }
+    if (def.requiresReview) {
+      const reviews = this.store.listReviews(stage.projectId);
+      const unreviewed = done.filter((t) => !reviews.some((r) => r.taskId === t.id && r.decision === 'APPROVED'));
+      if (unreviewed.length) return `results without an approving review: ${unreviewed.map((t) => t.id).join(', ')}`;
+    }
+    return null;
+  }
+
+  /**
+   * Latest accepted version per artifact across the stage's done tasks. After a restart only the current
+   * attempt counts: the result of a re-run stage is what this attempt produced and got reviewed.
+   */
+  private stageOutputs(stage: WorkflowStage): ArtifactRef[] {
+    const best = new Map<string, ArtifactRef>();
+    for (const t of this.stageTasks(stage)) {
+      if (t.status !== 'done') continue;
+      if (stage.attempt > 1 && stage.startedAt && t.updatedAt < stage.startedAt) continue;
+      for (const r of t.artifactVersions) if ((best.get(r.artifactId)?.version ?? 0) < r.version) best.set(r.artifactId, r);
+    }
+    return [...best.values()];
+  }
+
+  /**
+   * Architect: finish the current stage. Accepted only when the backend rules hold; then the stage
+   * either waits at its approval gate (bound to the output versions) or completes and the next starts.
+   */
+  completeStage(projectId: string, agent: string, input: { summary: string; resultText?: string; options?: { label: string; description?: string; artifactIds?: string[] }[] }): WorkflowState {
+    const s = this.activeState(projectId);
+    if (!s) throw new HubError('no active workflow', 404);
+    if (s.run.status !== 'RUNNING') throw new HubError(`workflow is ${s.run.status}`, 409);
+    if (this.store.getAgent(projectId, agent).role !== 'architect') throw new HubError('only the architect completes stages', 403);
+    const st = s.stages[s.run.currentIndex];
+    if (!st || !ACTIVE_STAGE.includes(st.status)) throw new HubError(`the current stage is ${st?.status} — nothing to complete (already completed or waiting)`, 409);
+    const def = s.run.stages[st.index];
+    if (def.role === 'architect' && (input.resultText ?? '').trim().length < 20) throw new HubError('this stage is produced by the architect: pass the stage result in result_text');
+    const problem = this.readiness(st, def);
+    if (problem) throw new HubError(`stage "${def.name}" is not ready: ${problem}`, 409);
+    const outputs = this.stageOutputs(st);
+    const options: StageOption[] = (input.options ?? []).map((o, i) => {
+      for (const id of o.artifactIds ?? []) if (!outputs.some((r) => r.artifactId === id)) throw new HubError(`option "${o.label}": artifact ${id} is not an output of this stage`);
+      return { key: `opt${i + 1}`, label: o.label, description: o.description ?? '', artifactIds: o.artifactIds ?? [] };
+    });
+    const resultText = [input.resultText?.trim(), input.summary.trim()].filter(Boolean).join('\n\n');
+    this.setStage(st.id, { result_text: resultText, output_versions: outputs, options, chosen_option: null });
+
+    if (def.requiresApproval) {
+      this.setStage(st.id, { status: 'WAITING_APPROVAL', reason: 'ожидает согласования пользователя' });
+      const files = outputs.map((r) => `- ${r.path ?? r.name ?? r.artifactId}: ${r.artifactId} v${r.version}`).join('\n');
+      this.store.createApproval(
+        projectId,
+        'stage',
+        agent,
+        null,
+        `Stage ${st.index + 1}/${s.run.stages.length} "${def.name}": approve the result`,
+        `${resultText}${files ? `\n\nOutputs:\n${files}` : ''}${options.length ? `\n\nOptions:\n${options.map((o) => `- ${o.label}${o.description ? `: ${o.description}` : ''}`).join('\n')}` : ''}\n\nAcceptance criteria:\n${def.acceptanceCriteria || '(none)'}`,
+        outputs,
+        null,
+        st.id,
+      );
+      this.store.postMessage(projectId, SYSTEM, HUMAN, `⏸ Этап «${def.name}» ждёт вашего согласования.`, null, false);
+        this.changed(projectId);
+    } else {
+      this.finishStage(st, outputs, null);
+    }
+    return this.state(projectId)!;
+  }
+
+  private finishStage(st: WorkflowStage, approved: ArtifactRef[], chosen: string | null) {
+    this.setStage(st.id, { status: 'COMPLETED', approved_versions: approved, chosen_option: chosen, reason: '', completed_at: now() });
+    this.changed(st.projectId);
+    this.advance(st.projectId);
+  }
+
+  /** Move to the next stage that is not completed; finish the run when there is none. */
+  private advance(projectId: string) {
+    const s = this.activeState(projectId);
+    if (!s || s.run.status !== 'RUNNING') return;
+    const blocked = s.stages.find((x) => ['STALE', 'FAILED'].includes(x.status));
+    if (blocked) {
+      this.setRun(s.run.id, { status: 'PAUSED', current_index: blocked.index, reason: `этап «${blocked.name}» требует перезапуска (${blocked.status})` });
+      this.changed(projectId);
+      return;
+    }
+    const next = s.stages.find((x) => x.status !== 'COMPLETED' && x.status !== 'CANCELLED');
+    if (!next) {
+      this.setRun(s.run.id, { status: 'COMPLETED', reason: '' });
+      this.store.postMessage(projectId, SYSTEM, HUMAN, `✅ Workflow «${s.run.templateName}» завершён: все ${s.stages.length} этапов выполнены.`, null, false);
+      this.changed(projectId);
+      return;
+    }
+    if (ACTIVE_STAGE.includes(next.status) || next.status === 'WAITING_APPROVAL') return;
+    this.startStage(next, 'previous stage completed');
+  }
+
+  /** User decision at a stage gate. */
+  decide(stageId: string, decision: 'approve' | 'changes' | 'reject', comment = '', option?: string, approvalAlreadyResolved = false): WorkflowState {
+    const st = this.getStage(stageId);
+    if (st.status !== 'WAITING_APPROVAL') throw new HubError(`stage is ${st.status}, not waiting for approval (already decided?)`, 409);
+    const run = this.runOf(st);
+    const def = run.stages[st.index];
+    // The approval covers exactly the output versions: if they changed, it no longer applies.
+    const stale = st.outputVersions.filter((r) => {
+      try {
+        return this.store.artifacts.get(r.artifactId).latestVersion !== r.version;
+      } catch {
+        return true;
+      }
+    });
+    if (stale.length && decision === 'approve') {
+      this.markStale(st, `материалы изменились после отправки на согласование: ${stale.map((r) => r.path ?? r.artifactId).join(', ')}`);
+      throw new HubError('the stage outputs changed after submission — the approval no longer applies; the stage is STALE', 409);
+    }
+    if (!approvalAlreadyResolved) this.closeStageApprovals(st, decision === 'approve' ? 'approved' : 'rejected', comment || decision);
+    if (decision === 'approve') {
+      let approved = st.outputVersions;
+      if (option) {
+        const o = st.options.find((x) => x.key === option);
+        if (!o) throw new HubError(`unknown option ${option}`);
+        if (o.artifactIds.length) approved = st.outputVersions.filter((r) => o.artifactIds.includes(r.artifactId));
+      } else if (st.options.length > 1) {
+        throw new HubError('choose one of the offered options');
+      }
+      this.setStage(st.id, { comment });
+      this.store.postMessage(st.projectId, HUMAN, this.store.architectName(st.projectId), `Stage "${def.name}" approved${option ? ` (option: ${st.options.find((o) => o.key === option)?.label})` : ''}.${comment ? `\n${comment}` : ''}`, null, false);
+      this.finishStage(st, approved, option ?? null);
+    } else if (decision === 'changes') {
+      this.setStage(st.id, { status: 'PENDING' });
+      this.startStage(this.getStage(st.id), 'the user requested changes', comment || 'changes requested');
+    } else {
+      this.setStage(st.id, { status: 'FAILED', reason: `отклонено пользователем${comment ? `: ${comment}` : ''}`, comment });
+      this.setRun(run.id, { status: 'PAUSED', reason: `результат этапа «${def.name}» отклонён — перезапустите этап или отмените workflow` });
+      this.changed(st.projectId);
+    }
+    return this.state(st.projectId)!;
+  }
+
+  private closeStageApprovals(st: WorkflowStage, status: 'approved' | 'rejected' | 'superseded', response: string) {
+    const rows = this.db.prepare("SELECT id FROM approvals WHERE stage_id = ? AND status = 'pending'").all(st.id) as { id: string }[];
+    for (const r of rows) {
+      this.db.prepare('UPDATE approvals SET status = ?, response = ? WHERE id = ?').run(status, response, r.id);
+      this.store.notify({ type: 'approval.updated', projectId: st.projectId, approval: this.store.getApproval(r.id) });
+    }
+  }
+
+  // ---------------------------------------------------------- staleness
+  private markStale(st: WorkflowStage, reason: string) {
+    if (st.status === 'WAITING_APPROVAL') this.closeStageApprovals(st, 'superseded', reason);
+    this.setStage(st.id, { status: 'STALE', reason });
+  }
+
+  /**
+   * An artifact got a new version. If it is part of an approved / submitted stage result, that stage and
+   * every stage depending on it (directly or transitively) become STALE, and the run pauses for the user.
+   */
+  onArtifactChanged(projectId: string, artifactId: string, version: number) {
+    const s = this.activeState(projectId);
+    if (!s) return;
+    const sources = s.stages.filter(
+      (st) => HAS_RESULT.includes(st.status) && [...st.approvedVersions, ...st.outputVersions].some((r) => r.artifactId === artifactId && r.version < version),
+    );
+    if (!sources.length) return;
+    const staleKeys = new Set(sources.map((x) => x.key));
+    // Dependents: any later stage whose inputs include a stale stage (transitively).
+    for (const st of s.stages) {
+      const def = s.run.stages[st.index];
+      if (def.inputStages.some((k) => staleKeys.has(k))) staleKeys.add(st.key);
+    }
+    const ref = sources[0].approvedVersions.concat(sources[0].outputVersions).find((r) => r.artifactId === artifactId);
+    let first: WorkflowStage | null = null;
+    for (const st of s.stages) {
+      if (!staleKeys.has(st.key) || ['PENDING', 'CANCELLED', 'STALE'].includes(st.status)) continue;
+      const own = sources.some((x) => x.id === st.id);
+      this.markStale(st, own ? `утверждённый материал изменён: ${ref?.path ?? artifactId} → v${version}` : `изменились входные материалы (этап «${sources[0].name}»)`);
+      for (const t of this.stageTasks(st)) if (['todo', 'in_progress'].includes(t.status) && !own) this.store.cancelTask(projectId, t.id);
+      first ??= st;
+    }
+    if (first) {
+      this.setRun(s.run.id, { status: 'PAUSED', current_index: first.index, reason: `изменены утверждённые материалы — этап «${first.name}» и зависимые требуют повторной проверки` });
+      this.store.postMessage(projectId, SYSTEM, HUMAN, `⚠ Изменён утверждённый материал (${ref?.path ?? artifactId} v${version}). Этапы помечены STALE, workflow приостановлен — перезапустите этап «${first.name}».`, null, false);
+      this.changed(projectId);
+    }
+  }
+
+  // ------------------------------------------------------ agents & wakes
+  /** While the workflow waits (gate / paused / stale) agents are not started — except to answer the human. */
+  allowWake(projectId: string, agentRole: Role, reason: string): boolean {
+    const s = this.activeState(projectId);
+    if (!s) return true;
+    if (reason.startsWith('new message from human')) return true;
+    if (s.run.status === 'PENDING' || s.run.status === 'PAUSED') return false;
+    const cur = s.stages[s.run.currentIndex];
+    if (!cur || !ACTIVE_STAGE.includes(cur.status)) return false;
+    void agentRole;
+    return true;
+  }
+
+  /** Project (re)started: wake the architect for the current stage instead of generic planning. Returns true if handled. */
+  kick(projectId: string): boolean {
+    const s = this.activeState(projectId);
+    if (!s) return false;
+    if (s.run.status !== 'RUNNING') return true;
+    const cur = s.stages[s.run.currentIndex];
+    if (cur && ACTIVE_STAGE.includes(cur.status)) {
+      const def = s.run.stages[cur.index];
+      const tasks = this.stageTasks(cur);
+      if (!tasks.some((t) => ['todo', 'in_progress'].includes(t.status))) {
+        this.store.wake(projectId, this.store.architectName(projectId), `workflow resumed: stage "${def.name}" — continue (plan tasks, review, or complete_stage)`);
+      }
+    }
+    return true;
+  }
+
+  /**
+   * After any agent turn: if the current stage's work is finished but the architect has not completed it,
+   * nudge the architect (at most twice per attempt); then pause the run so a human can look.
+   */
+  afterTurn(projectId: string, agent: string) {
+    const s = this.activeState(projectId);
+    if (!s || s.run.status !== 'RUNNING') return;
+    const cur = s.stages[s.run.currentIndex];
+    if (!cur || !ACTIVE_STAGE.includes(cur.status)) return;
+    const def = s.run.stages[cur.index];
+    if (def.role === 'architect' || this.readiness(cur, def)) return;
+    const arch = this.store.architectName(projectId);
+    const nudges = Number(this.db.prepare("SELECT COUNT(*) AS n FROM runs WHERE project_id = ? AND agent = ? AND reason LIKE ? AND started_at >= ?").get(projectId, arch, `%stage "${def.name}": all tasks accepted%`, cur.startedAt ?? '')!.n);
+    if (nudges >= 2) {
+      this.setStage(cur.id, { status: 'PAUSED', reason: 'задачи этапа выполнены, но архитектор не завершил этап — проверьте и возобновите' });
+      this.setRun(s.run.id, { status: 'PAUSED', reason: `этап «${def.name}» не завершён архитектором` });
+      this.changed(projectId);
+      return;
+    }
+    this.store.wake(projectId, arch, `workflow stage "${def.name}": all tasks accepted — check the acceptance criteria, then call complete_stage (or create the missing tasks)`);
+  }
+
+  /** Workflow part of an agent's context (the current stage, its inputs and progress). */
+  contextFor(projectId: string): WorkflowContext | null {
+    const s = this.activeState(projectId) ?? this.state(projectId);
+    if (!s) return null;
+    const cur = s.stages[Math.min(s.run.currentIndex, s.stages.length - 1)];
+    const def = s.run.stages[cur.index];
+    const byKey = new Map(s.stages.map((x) => [x.key, x]));
+    return {
+      templateName: s.run.templateName,
+      runStatus: s.run.status,
+      index: cur.index,
+      total: s.stages.length,
+      stage: { ...def, id: cur.id, status: cur.status, attempt: cur.attempt, comment: cur.comment },
+      inputs: def.inputStages
+        .map((k) => byKey.get(k))
+        .filter((x): x is WorkflowStage => !!x)
+        .map((x) => ({ stage: x.name, resultText: x.resultText, versions: x.approvedVersions })),
+      completed: s.stages.filter((x) => x.status === 'COMPLETED').map((x) => x.name),
+    };
+  }
+}

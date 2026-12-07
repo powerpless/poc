@@ -1,0 +1,474 @@
+import { useCallback, useEffect, useState } from 'react';
+import type { Agent, Approval, Artifact, Review, StageStatus, Task, WorkflowStage, WorkflowStageDef, WorkflowState, WorkflowTemplate } from '@agent-hub/shared';
+import type { Api } from './api.ts';
+import { TYPE_LABEL } from './Artifacts.tsx';
+
+export const STAGE_LABEL: Record<StageStatus, string> = {
+  PENDING: 'Ожидает',
+  RUNNING: 'Выполняется',
+  IN_REVIEW: 'На ревью',
+  WAITING_APPROVAL: 'Ждёт согласования',
+  COMPLETED: 'Завершён',
+  PAUSED: 'Пауза',
+  FAILED: 'Ошибка',
+  CANCELLED: 'Отменён',
+  STALE: 'Устарел',
+};
+const RUN_LABEL: Record<string, string> = { PENDING: 'Не запущен', RUNNING: 'Выполняется', PAUSED: 'Приостановлен', COMPLETED: 'Завершён', CANCELLED: 'Отменён', FAILED: 'Ошибка' };
+
+/** Template picker (used when creating a project and when attaching a workflow). */
+export function TemplateSelect({ api, value, onChange }: { api: Api; value: string; onChange: (id: string) => void }) {
+  const [list, setList] = useState<WorkflowTemplate[]>([]);
+  useEffect(() => {
+    api.get<WorkflowTemplate[]>('/api/workflow-templates').then(setList).catch(() => {});
+  }, [api]);
+  return (
+    <select value={value} onChange={(e) => onChange(e.target.value)}>
+      <option value="">— без workflow —</option>
+      {list.map((t) => (
+        <option key={t.id} value={t.id}>
+          {t.name} · этапов {t.stages.length} · v{t.version}
+        </option>
+      ))}
+    </select>
+  );
+}
+
+// ------------------------------------------------------------ in a project
+
+export function WorkflowPanel({
+  api,
+  projectId,
+  workflow,
+  tasks,
+  reviews,
+  artifacts,
+  agents,
+  approvals,
+  act,
+}: {
+  api: Api;
+  projectId: string;
+  workflow: WorkflowState | null;
+  tasks: Task[];
+  reviews: Review[];
+  artifacts: Artifact[];
+  agents: Agent[];
+  approvals: Approval[];
+  act: (fn: () => Promise<unknown>) => void;
+}) {
+  const [open, setOpen] = useState<string | null>(null);
+  const [attach, setAttach] = useState('');
+  const base = `/api/projects/${projectId}/workflow`;
+  if (!workflow) {
+    return (
+      <div className="card workflow none">
+        <span className="muted small">Workflow не подключён.</span>
+        <TemplateSelect api={api} value={attach} onChange={setAttach} />
+        <button className="small" disabled={!attach} onClick={() => act(() => api.post(base, { templateId: attach }))}>
+          Подключить
+        </button>
+      </div>
+    );
+  }
+  const { run, stages } = workflow;
+  const done = stages.filter((s) => s.status === 'COMPLETED').length;
+  const cur = stages[run.currentIndex];
+  const curDef = run.stages[run.currentIndex];
+  const responsible = agents.find((a) => a.role === curDef?.role);
+  const pendingGate = approvals.find((a) => a.kind === 'stage' && a.status === 'pending');
+  const sel = stages.find((s) => s.id === open) ?? null;
+
+  return (
+    <div className={`card workflow run-${run.status}`}>
+      <div className="wf-head">
+        <div>
+          <strong>Workflow «{run.templateName}»</strong> <span className="small muted">v{run.templateVersion} · {RUN_LABEL[run.status]}</span>
+          <div className="small">
+            Этап {Math.min(run.currentIndex + 1, stages.length)}/{stages.length}: <strong>{cur?.name}</strong> — {STAGE_LABEL[cur?.status ?? 'PENDING']} · ответственный:{' '}
+            {responsible ? `${responsible.displayName || responsible.name} (${curDef.role === 'architect' ? 'архитектор' : 'исполнитель'})` : curDef?.role}
+          </div>
+        </div>
+        <div className="actions">
+          {run.status === 'PENDING' && (
+            <button className="primary small" onClick={() => act(() => api.post(`${base}/start`))}>
+              ▶ Запустить workflow
+            </button>
+          )}
+          {run.status === 'RUNNING' && (
+            <button className="small" onClick={() => act(() => api.post(`${base}/pause`))}>
+              ❚❚ Пауза
+            </button>
+          )}
+          {run.status === 'PAUSED' && (
+            <button className="primary small" onClick={() => act(() => api.post(`${base}/resume`))}>
+              ▶ Возобновить
+            </button>
+          )}
+          {!['COMPLETED', 'CANCELLED', 'FAILED'].includes(run.status) && (
+            <button className="ghost danger small" onClick={() => confirm('Отменить workflow? Незавершённые этапы и их открытые задачи будут отменены.') && act(() => api.post(`${base}/cancel`))}>
+              Отменить
+            </button>
+          )}
+        </div>
+      </div>
+      <div className="wf-progress" role="progressbar" aria-valuemin={0} aria-valuemax={stages.length} aria-valuenow={done}>
+        <div style={{ width: `${(done / stages.length) * 100}%` }} />
+      </div>
+      {run.reason && <div className="warn small">Причина остановки: {run.reason}</div>}
+      {pendingGate && <div className="small">⏸ Ожидает вашего решения — см. «Нужно ваше решение» выше или откройте этап.</div>}
+      <div className="wf-stages">
+        {stages.map((s) => (
+          <button key={s.id} className={`wf-stage ${s.status} ${s.index === run.currentIndex ? 'current' : ''} ${open === s.id ? 'open' : ''}`} onClick={() => setOpen(open === s.id ? null : s.id)} title={`${s.name}: ${STAGE_LABEL[s.status]}`}>
+            <span className="n">{s.index + 1}</span>
+            <span className="nm">{s.name}</span>
+            <span className={`st ${s.status}`}>{STAGE_LABEL[s.status]}</span>
+          </button>
+        ))}
+      </div>
+      {sel && <StageDetail api={api} stage={sel} def={run.stages[sel.index]} tasks={tasks} reviews={reviews} artifacts={artifacts} approval={approvals.find((a) => a.stageId === sel.id && a.status === 'pending') ?? null} act={act} />}
+    </div>
+  );
+}
+
+function StageDetail({
+  api,
+  stage,
+  def,
+  tasks,
+  reviews,
+  artifacts,
+  approval,
+  act,
+}: {
+  api: Api;
+  stage: WorkflowStage;
+  def: WorkflowStageDef;
+  tasks: Task[];
+  reviews: Review[];
+  artifacts: Artifact[];
+  approval: Approval | null;
+  act: (fn: () => Promise<unknown>) => void;
+}) {
+  const [comment, setComment] = useState('');
+  const [option, setOption] = useState('');
+  const own = tasks.filter((t) => t.stageId === stage.id);
+  const ownReviews = reviews.filter((r) => own.some((t) => t.id === r.taskId));
+  const versions = stage.status === 'COMPLETED' ? stage.approvedVersions : stage.outputVersions;
+  const decide = (decision: 'approve' | 'changes' | 'reject') =>
+    act(() => api.post(`/api/workflow/stages/${stage.id}/decision`, { decision, comment, ...(option ? { option } : {}) }).then(() => (setComment(''), setOption(''))));
+  const art = (id: string) => artifacts.find((a) => a.id === id);
+
+  return (
+    <div className="wf-detail">
+      <div className="small muted">
+        {def.role === 'architect' ? 'Результат пишет архитектор' : 'Задачи выполняет исполнитель'} · ревью: {def.requiresReview ? 'да' : 'нет'} · согласование пользователем: {def.requiresApproval ? 'да' : 'нет'} · попытка {stage.attempt}
+      </div>
+      {def.description && <div className="small">{def.description}</div>}
+      {stage.reason && <div className="warn small">{stage.reason}</div>}
+      {def.acceptanceCriteria && (
+        <div className="small">
+          <span className="muted">Критерии приёмки: </span>
+          {def.acceptanceCriteria}
+        </div>
+      )}
+      {def.outputs.length > 0 && <div className="small muted">Ожидаемые выходы: {def.outputs.join('; ')}</div>}
+      <div className="small">
+        <span className="muted">Задачи ({own.length}): </span>
+        {own.length ? own.map((t) => `${t.title} [${t.status}]`).join(', ') : '—'}
+      </div>
+      {ownReviews.length > 0 && (
+        <div className="small">
+          <span className="muted">Ревью: </span>
+          {ownReviews.map((r) => `${r.decision === 'APPROVED' ? '✔' : '↺'} ит.${r.iteration}${r.score != null ? ` (${r.score}/10)` : ''}`).join(' · ')}
+        </div>
+      )}
+      {stage.resultText && <pre className="details">{stage.resultText}</pre>}
+      {versions.length > 0 && (
+        <div className="small">
+          <span className="muted">{stage.status === 'COMPLETED' ? 'Утверждённые версии: ' : 'Версии результата: '}</span>
+          {versions.map((v, i) => (
+            <span key={v.artifactId}>
+              {i > 0 && ', '}
+              <a href={api.artifactUrl(v.artifactId, v.version, true)} download>
+                {v.path ?? v.name} v{v.version}
+              </a>
+              {art(v.artifactId) && <span className="muted"> ({TYPE_LABEL[art(v.artifactId)!.type]})</span>}
+            </span>
+          ))}
+        </div>
+      )}
+      {stage.chosenOption && <div className="small">Выбран вариант: {stage.options.find((o) => o.key === stage.chosenOption)?.label}</div>}
+      {stage.comment && <div className="small muted">Комментарий пользователя: {stage.comment}</div>}
+
+      {stage.status === 'WAITING_APPROVAL' && (
+        <div className="gate">
+          <strong>Согласование этапа</strong>
+          {stage.options.length > 0 && (
+            <div className="options">
+              {stage.options.map((o) => (
+                <label key={o.key} className="check small">
+                  <input type="radio" name={`opt-${stage.id}`} checked={option === o.key} onChange={() => setOption(o.key)} />
+                  <span>
+                    <strong>{o.label}</strong>
+                    {o.description && ` — ${o.description}`}
+                  </span>
+                </label>
+              ))}
+            </div>
+          )}
+          <textarea rows={2} placeholder="Комментарий (для «Запросить изменения» — что исправить)" value={comment} onChange={(e) => setComment(e.target.value)} />
+          <div className="actions">
+            <button className="ghost danger small" onClick={() => confirm('Отклонить результат этапа? Workflow будет приостановлен.') && decide('reject')}>
+              Отклонить
+            </button>
+            <button className="small" onClick={() => decide('changes')}>
+              Запросить изменения
+            </button>
+            <button className="primary small" disabled={stage.options.length > 1 && !option} onClick={() => decide('approve')}>
+              Утвердить{option ? ' выбранный вариант' : ''}
+            </button>
+          </div>
+          {approval && <div className="small muted">Решение относится к версиям, указанным выше.</div>}
+        </div>
+      )}
+      {['STALE', 'FAILED', 'PAUSED'].includes(stage.status) && (
+        <div className="gate">
+          <textarea rows={2} placeholder="Комментарий для архитектора (необязательно)" value={comment} onChange={(e) => setComment(e.target.value)} />
+          <div className="actions left">
+            <button className="primary small" onClick={() => act(() => api.post(`/api/workflow/stages/${stage.id}/restart`, { comment }).then(() => setComment('')))}>
+              ↻ Перезапустить этап
+            </button>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ------------------------------------------------------------- templates
+
+const blankStage = (i: number): WorkflowStageDef => ({
+  key: `stage-${i + 1}`,
+  name: `Этап ${i + 1}`,
+  description: '',
+  role: 'executor',
+  instructions: '',
+  inputStages: [],
+  outputs: [],
+  acceptanceCriteria: '',
+  requiresReview: true,
+  requiresApproval: false,
+});
+
+export function TemplatesView({ api, refreshKey }: { api: Api; refreshKey: number }) {
+  const [list, setList] = useState<WorkflowTemplate[]>([]);
+  const [selected, setSelected] = useState<string | null>(null);
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const load = useCallback(() => api.get<WorkflowTemplate[]>('/api/workflow-templates').then(setList).catch((e) => setMsg({ ok: false, text: e.message })), [api]);
+  useEffect(() => {
+    load();
+  }, [load, refreshKey]);
+  const run = async (fn: () => Promise<any>, ok?: string) => {
+    setMsg(null);
+    try {
+      const r = await fn();
+      await load();
+      if (ok) setMsg({ ok: true, text: ok });
+      return r;
+    } catch (e) {
+      setMsg({ ok: false, text: (e as Error).message });
+    }
+  };
+  const t = list.find((x) => x.id === selected) ?? null;
+  return (
+    <div className="profiles">
+      <div className="profiles-head">
+        <h2>Шаблоны workflow</h2>
+        <button
+          className="primary"
+          onClick={async () => {
+            const name = prompt('Название шаблона');
+            if (!name?.trim()) return;
+            const created = await run(() => api.post('/api/workflow-templates', { name: name.trim(), stages: [blankStage(0)] }));
+            if (created) setSelected(created.id);
+          }}
+        >
+          + Новый шаблон
+        </button>
+      </div>
+      <p className="muted small">
+        Последовательные этапы: роль, инструкции, входы и выходы, критерии приёмки, ревью и согласование. Изменения шаблона не затрагивают уже созданные
+        workflow — они используют зафиксированную версию.
+      </p>
+      {msg && <div className={msg.ok ? 'ok-text small' : 'error small'}>{msg.text}</div>}
+      <div className="profiles-grid">
+        <nav className="profile-list">
+          {list.map((x) => (
+            <button key={x.id} className={`profile-item ${selected === x.id ? 'active' : ''}`} onClick={() => setSelected(x.id)}>
+              <strong>{x.name}</strong>
+              <span className="small muted">
+                этапов {x.stages.length} · v{x.version}
+                {x.builtinKey ? ' · встроенный' : ''}
+              </span>
+            </button>
+          ))}
+        </nav>
+        {t ? (
+          <TemplateEditor
+            key={`${t.id}-${t.version}`}
+            template={t}
+            onSave={(patch) => run(() => api.req('PUT', `/api/workflow-templates/${t.id}`, patch), 'Сохранено (новая версия шаблона)')}
+            onDuplicate={() => run(() => api.post(`/api/workflow-templates/${t.id}/duplicate`)).then((c) => c && setSelected(c.id))}
+            onDelete={() => confirm(`Удалить шаблон «${t.name}»? Идущие workflow не пострадают.`) && run(() => api.del(`/api/workflow-templates/${t.id}`)).then(() => setSelected(null))}
+          />
+        ) : (
+          <div className="empty">Выберите шаблон слева.</div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function TemplateEditor({
+  template,
+  onSave,
+  onDuplicate,
+  onDelete,
+}: {
+  template: WorkflowTemplate;
+  onSave: (patch: { name: string; description: string; stages: WorkflowStageDef[] }) => void;
+  onDuplicate: () => void;
+  onDelete: () => void;
+}) {
+  const [name, setName] = useState(template.name);
+  const [description, setDescription] = useState(template.description);
+  const [stages, setStages] = useState<WorkflowStageDef[]>(template.stages);
+  const [open, setOpen] = useState<number | null>(null);
+  const set = (i: number, patch: Partial<WorkflowStageDef>) => setStages(stages.map((s, j) => (j === i ? { ...s, ...patch } : s)));
+  const move = (i: number, d: -1 | 1) => {
+    const j = i + d;
+    if (j < 0 || j >= stages.length) return;
+    const next = [...stages];
+    [next[i], next[j]] = [next[j], next[i]];
+    setStages(next);
+    setOpen(j);
+  };
+  return (
+    <div className="card profile-editor">
+      <div className="prov-head">
+        <h3>
+          {template.name} <span className="small muted">v{template.version}</span>
+        </h3>
+        <div className="actions">
+          <button className="small" onClick={onDuplicate}>
+            Дублировать
+          </button>
+          <button className="ghost danger small" onClick={onDelete}>
+            Удалить
+          </button>
+        </div>
+      </div>
+      <label>
+        Название
+        <input value={name} onChange={(e) => setName(e.target.value)} />
+      </label>
+      <label>
+        Описание
+        <textarea rows={2} value={description} onChange={(e) => setDescription(e.target.value)} />
+      </label>
+      <div className="small muted">Этапы выполняются по порядку. Предметные требования (стиль, формат, платформа) задавайте в профиле проекта.</div>
+      {stages.map((s, i) => (
+        <div key={i} className={`kb-entry ${open === i ? 'open' : ''}`}>
+          <div className="tpl-stage-head">
+            <button className="artifact-head" onClick={() => setOpen(open === i ? null : i)}>
+              <span className="atype">{i + 1}</span>
+              <span className="aname">{s.name}</span>
+              <span className="small muted">
+                {s.role === 'architect' ? 'архитектор' : 'исполнитель'}
+                {s.requiresReview ? ' · ревью' : ''}
+                {s.requiresApproval ? ' · согласование' : ''}
+              </span>
+            </button>
+            <span className="vactions">
+              <button className="small ghost" aria-label="Выше" onClick={() => move(i, -1)} disabled={i === 0}>
+                ↑
+              </button>
+              <button className="small ghost" aria-label="Ниже" onClick={() => move(i, 1)} disabled={i === stages.length - 1}>
+                ↓
+              </button>
+              <button className="small ghost danger" aria-label="Удалить этап" onClick={() => setStages(stages.filter((_, j) => j !== i))} disabled={stages.length === 1}>
+                ×
+              </button>
+            </span>
+          </div>
+          {open === i && (
+            <div className="form-grid">
+              <div className="row">
+                <label>
+                  Название
+                  <input value={s.name} onChange={(e) => set(i, { name: e.target.value })} />
+                </label>
+                <label>
+                  Ключ (для зависимостей)
+                  <input value={s.key} onChange={(e) => set(i, { key: e.target.value })} />
+                </label>
+              </div>
+              <label>
+                Описание
+                <textarea rows={2} value={s.description} onChange={(e) => set(i, { description: e.target.value })} />
+              </label>
+              <div className="row">
+                <label>
+                  Ответственная роль
+                  <select value={s.role} onChange={(e) => set(i, { role: e.target.value as any, ...(e.target.value === 'architect' ? { requiresReview: false } : {}) })}>
+                    <option value="executor">Исполнитель (задачи + ревью архитектора)</option>
+                    <option value="architect">Архитектор (пишет результат сам)</option>
+                  </select>
+                </label>
+                <label>
+                  Входы — результаты этапов
+                  <select multiple value={s.inputStages} onChange={(e) => set(i, { inputStages: Array.from(e.target.selectedOptions).map((o) => o.value) })} size={Math.min(4, Math.max(2, i))}>
+                    {stages.slice(0, i).map((p) => (
+                      <option key={p.key} value={p.key}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <label>
+                Инструкции
+                <textarea rows={3} value={s.instructions} onChange={(e) => set(i, { instructions: e.target.value })} />
+              </label>
+              <label>
+                Ожидаемые выходные артефакты (по одному на строку)
+                <textarea rows={2} value={s.outputs.join('\n')} onChange={(e) => set(i, { outputs: e.target.value.split('\n') })} />
+              </label>
+              <label>
+                Критерии приёмки
+                <textarea rows={2} value={s.acceptanceCriteria} onChange={(e) => set(i, { acceptanceCriteria: e.target.value })} />
+              </label>
+              <label className="check small">
+                <input type="checkbox" checked={s.requiresReview} disabled={s.role === 'architect'} onChange={(e) => set(i, { requiresReview: e.target.checked })} />
+                нужно ревью другим агентом
+              </label>
+              <label className="check small">
+                <input type="checkbox" checked={s.requiresApproval} onChange={(e) => set(i, { requiresApproval: e.target.checked })} />
+                нужно согласование пользователем (точка согласования)
+              </label>
+            </div>
+          )}
+        </div>
+      ))}
+      <div className="actions">
+        <button className="small" onClick={() => (setStages([...stages, blankStage(stages.length)]), setOpen(stages.length))}>
+          + Этап
+        </button>
+        <button className="primary" onClick={() => onSave({ name, description, stages: stages.map((s) => ({ ...s, outputs: s.outputs.map((o) => o.trim()).filter(Boolean) })) })}>
+          Сохранить
+        </button>
+      </div>
+    </div>
+  );
+}

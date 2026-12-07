@@ -55,8 +55,72 @@ const ctx = (await tool('get_context')).text;
 const scenario = ctx.match(/\[scenario:([\w-]+)\]/)?.[1] ?? 'fix-once';
 await tool('read_inbox');
 const tasks = parseTasks((await tool('list_tasks')).text);
+const wfText = (await tool('get_workflow')).text;
+const WORKFLOW = !wfText.startsWith('This project has no workflow') && !wfText.startsWith('Error');
+/** "[reject:script,storyboard]" in the goal: the architect rejects the first submission of tasks of these stages. */
+const rejectStages = (ctx.match(/\[reject:([\w,-]+)\]/)?.[1] ?? '').split(',').filter(Boolean);
 
-if (ROLE === 'architect') {
+function parseWorkflow(text) {
+  const run = text.match(/^Workflow ".*?" \(template v\d+\) — (\w+)/m)?.[1];
+  const cur = text.match(/^→ (\d+)\. (.*?) \(key: ([\w-]+)\) \[(\w+)(?:, attempt (\d+))?\](.*)$/m);
+  if (!cur) return { run, stage: null };
+  const taskIds = [...(cur[6].match(/tasks: (.*)$/)?.[1] ?? '').matchAll(/(t_\w+) (\w+)/g)].map((m) => ({ id: m[1], status: m[2] }));
+  const role = text.match(/^Current stage: .*? \(responsible: (\w+)\)/m)?.[1];
+  return { run, stage: { index: Number(cur[1]), name: cur[2], key: cur[3], status: cur[4], attempt: Number(cur[5] ?? 1), tasks: taskIds, role } };
+}
+
+async function architectWorkflow() {
+  for (let round = 0; round < 4; round++) {
+    let acted = false;
+    // 1. Review submissions (stage-specific rule: reject the first iteration of listed stages).
+    const wf0 = parseWorkflow((await tool('get_workflow')).text);
+    for (const t of parseTasks((await tool('list_tasks')).text).filter((x) => x.status === 'review')) {
+      const lt = (await tool('list_tasks')).text;
+      const iteration = Number(lt.match(new RegExp(`${t.id} .*?review iteration (\\d+)`))?.[1] ?? 1);
+      const reject = wf0.stage && rejectStages.includes(wf0.stage.key) && iteration === 1;
+      const r = await tool('review_task', {
+        taskId: t.id,
+        decision: reject ? 'CHANGES_REQUESTED' : 'APPROVED',
+        assessment: reject ? 'Нужна доработка.' : 'Критерии этапа выполнены.',
+        score: reject ? 5 : 9,
+        required_changes: reject ? ['Уточните результат по критериям этапа.'] : [],
+      });
+      act(`review_task ${t.id} ${reject ? 'CHANGES_REQUESTED' : 'APPROVED'}: ${r.text}`);
+      acted = true;
+    }
+    // 2. Drive the current stage.
+    const wf = parseWorkflow((await tool('get_workflow')).text);
+    if (wf.run !== 'RUNNING' || !wf.stage || !['RUNNING', 'IN_REVIEW'].includes(wf.stage.status)) {
+      act(`idle: workflow ${wf.run}, stage ${wf.stage?.key} ${wf.stage?.status}`);
+      break;
+    }
+    const st = wf.stage;
+    if (st.role === 'architect') {
+      const options = ctx.includes('[options]') ? [{ label: 'Вариант A', description: 'спокойный' }, { label: 'Вариант B', description: 'энергичный' }] : undefined;
+      const r = await tool('complete_stage', { summary: `Этап ${st.name} готов.`, result_text: `Результат этапа «${st.name}», попытка ${st.attempt}: концепция кофейни для утренней аудитории.`, options });
+      act(`complete_stage ${st.key}: ${r.isError ? 'ERROR ' : ''}${r.text}`);
+      acted = true;
+      if (r.isError) break;
+      continue;
+    }
+    const open = st.tasks.filter((t) => !['done', 'cancelled'].includes(t.status));
+    if (open.length) break; // wait for the executor / reviews
+    const r = await tool('complete_stage', { summary: `Этап ${st.name}: задачи приняты, критерии выполнены.` });
+    act(`complete_stage ${st.key}: ${r.isError ? 'ERROR ' : ''}${r.text}`);
+    if (r.isError) {
+      // Not ready (no tasks yet, or restarted): create the stage task (idempotent by title on the hub).
+      const c = await tool('create_task', { title: `${st.name} — попытка ${st.attempt}`, description: `Выполни этап «${st.name}».` });
+      act(`create_task ${st.key}: ${c.text}`);
+      break;
+    }
+    acted = true;
+    if (!acted) break;
+  }
+}
+
+if (ROLE === 'architect' && WORKFLOW) {
+  await architectWorkflow();
+} else if (ROLE === 'architect') {
   if (!tasks.length) {
     const r = await tool('create_task', {
       title: 'Слоган кофейни',
@@ -95,22 +159,23 @@ if (ROLE === 'architect') {
     await tool('claim_task', { taskId: t.id });
     const reviews = (await tool('get_reviews', { taskId: t.id })).text;
     const fixes = (reviews.match(/"CHANGES_REQUESTED"/g) ?? []).length;
-    const file = join(cwd, 'docs', 'slogan.md');
+    const rel = WORKFLOW ? `docs/${t.id}.md` : 'docs/slogan.md';
+    const file = join(cwd, ...rel.split('/'));
     mkdirSync(dirname(file), { recursive: true });
     writeFileSync(file, fixes === 0 ? `Слоган v1\nБодрое утро\n` : `Слоган v${fixes + 1}\nБодрое утро с кофе\n`);
     if (KIND === 'production') {
       const arts = (await tool('list_artifacts')).text;
-      const existing = arts.match(/(art_\w+) \[\w+\] ".*?" v\d+ — docs\/slogan\.md/)?.[1];
+      const existing = arts.split('\n').find((l) => l.includes(` — ${rel}`))?.match(/^(art_\w+)/)?.[1];
       const r = existing
         ? await tool('create_artifact_version', { artifactId: existing, note: `fix ${fixes}`, taskId: t.id })
-        : await tool('register_artifact', { path: 'docs/slogan.md', type: 'TEXT', name: 'Слоган', taskId: t.id });
+        : await tool('register_artifact', { path: rel, type: 'TEXT', name: WORKFLOW ? t.title : 'Слоган', taskId: t.id });
       act(`${existing ? 'create_artifact_version' : 'register_artifact'}: ${r.text}`);
     } else {
       execFileSync('git', ['add', '-A'], { cwd });
       execFileSync('git', ['-c', 'user.name=mock', '-c', 'user.email=mock@x', 'commit', '-m', t.title], { cwd });
       act('git commit');
     }
-    const s = await tool('submit_for_review', { taskId: t.id, summary: `Сделано (исправлений учтено: ${fixes}).`, files: ['docs/slogan.md'] });
+    const s = await tool('submit_for_review', { taskId: t.id, summary: `Сделано (исправлений учтено: ${fixes}).`, files: [rel] });
     act(`submit_for_review: ${s.isError ? 'ERROR ' : ''}${s.text}`);
     if (scenario === 'self-approve') {
       const self = await tool('review_task', { taskId: t.id, decision: 'APPROVED', assessment: 'self' });

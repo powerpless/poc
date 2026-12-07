@@ -1,3 +1,4 @@
+import { WorkflowEngine } from './workflow.ts';
 import { KnowledgeBase, tokens as kbTokens } from './knowledge.ts';
 import { ArtifactRegistry } from './artifacts.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
@@ -155,6 +156,7 @@ const toTask = (r: Row): Task => ({
   summary: r.summary,
   deliverables: parseList(r.deliverables),
   submissions: r.submissions ?? 0,
+  stageId: r.stage_id ?? null,
   pausedReason: r.paused_reason ?? '',
   artifactVersions: parseRefs(r.artifact_versions),
   createdAt: r.created_at,
@@ -208,6 +210,7 @@ const toApproval = (r: Row): Approval => ({
   status: r.status,
   response: r.response,
   kbVersionId: r.kb_version_id ?? null,
+  stageId: r.stage_id ?? null,
   artifactVersions: parseRefs(r.artifact_versions),
   createdAt: r.created_at,
 });
@@ -228,6 +231,8 @@ export interface CreateProjectInput {
   repoPath?: string;
   kind?: ProjectKind;
   profileId?: string | null;
+  /** Workflow template to attach (frozen copy); started from the project's workflow panel. */
+  workflowTemplateId?: string | null;
   repoUrl?: string;
   autoPush?: boolean;
   baseBranch?: string;
@@ -245,16 +250,24 @@ export class Store {
   readonly artifacts: ArtifactRegistry;
   /** Project profiles & knowledge base. */
   readonly kb: KnowledgeBase;
+  /** Workflow engine (sequential stages over tasks / reviews / approvals). */
+  readonly workflow: WorkflowEngine;
 
   constructor(private db: DatabaseSync) {
     this.artifacts = new ArtifactRegistry(db, (e) => this.emit(e));
     this.kb = new KnowledgeBase(db, (e) => this.emit(e));
+    this.workflow = new WorkflowEngine(db, this);
   }
 
   on(fn: (e: HubEvent) => void) {
     this.listeners.add(fn);
     return () => this.listeners.delete(fn);
   }
+  /** Broadcast an event (used by the workflow engine and other modules). */
+  notify(e: HubEvent) {
+    this.emit(e);
+  }
+
   private emit(e: HubEvent) {
     for (const fn of this.listeners) fn(e);
   }
@@ -275,6 +288,7 @@ export class Store {
     if (input.kind === 'production' && input.repoUrl) throw new HubError('production-проект не клонируется из git: укажите рабочую папку');
     if (input.repoPath) this.assertDirIsolated(input.repoPath, null);
     if (input.profileId) this.kb.getProfile(input.profileId);
+    if (input.workflowTemplateId) this.workflow.getTemplate(input.workflowTemplateId);
     const id = shortId('p');
     this.db
       .prepare(
@@ -303,6 +317,7 @@ export class Store {
     this.postMessage(id, SYSTEM, null, `Project created. Goal:\n${input.goal ?? '(not set)'}`);
     // Ask the runner to clone / create the repo right away so problems surface before the first run.
     this.emit({ type: 'project.prepare', projectId: id });
+    if (input.workflowTemplateId) this.workflow.createRun(id, input.workflowTemplateId);
     return this.getState(id);
   }
 
@@ -337,6 +352,10 @@ export class Store {
     const project = this.getProject(id);
     this.emit({ type: 'project.updated', projectId: id, project });
     if (before.status !== 'running' && project.status === 'running') this.kick(id);
+    // Paused: queued turns will not run; show the agents as idle (resuming re-wakes whoever has work).
+    if (before.status === 'running' && project.status === 'paused') {
+      for (const a of this.listAgents(id)) if (a.state === 'queued') this.setAgentState(id, a.name, 'idle');
+    }
     return project;
   }
 
@@ -370,8 +389,15 @@ export class Store {
   private kick(projectId: string) {
     const agents = this.listAgents(projectId);
     const tasks = this.listTasks(projectId);
+    // With an active workflow the engine decides whether (and why) the architect is woken.
+    const workflowHandled = this.workflow.kick(projectId);
     for (const a of agents) {
       if (a.role === 'architect') {
+        if (workflowHandled) {
+          if (tasks.some((t) => t.status === 'review')) this.wake(projectId, a.name, 'project resumed: review pending work');
+          if (this.unreadCount(a) > 0) this.wake(projectId, a.name, 'unread messages');
+          continue;
+        }
         const hasWork = tasks.some((t) => t.status === 'review') || !tasks.length || tasks.every((t) => ['done', 'cancelled'].includes(t.status));
         if (hasWork) this.wake(projectId, a.name, tasks.length ? 'project resumed: review pending work / plan next steps' : 'project started: plan the work');
       } else if (tasks.some((t) => t.assignee === a.name && ['todo', 'in_progress'].includes(t.status))) {
@@ -392,6 +418,7 @@ export class Store {
       media: this.listMedia(id),
       artifacts: this.artifacts.list(id),
       reviews: this.listReviews(id),
+      workflow: this.workflow.state(id),
     };
   }
 
@@ -479,6 +506,10 @@ export class Store {
     this.emit({ type: 'agent.updated', projectId, agent: this.getAgent(projectId, name) });
   }
 
+  architectName(projectId: string): string {
+    return this.architectOf(projectId).name;
+  }
+
   private architectOf(projectId: string): Agent {
     const a = this.listAgents(projectId).find((x) => x.role === 'architect');
     if (!a) throw new HubError('project has no architect');
@@ -502,6 +533,8 @@ export class Store {
     const agent = this.getAgent(projectId, agentName);
     // Never start an executor without a concrete task (a direct message is the only exception: it may need an answer).
     if (agent.role === 'executor' && !reason.startsWith('new message from') && !this.hasOpenTask(projectId, agentName)) return;
+    // While a workflow waits for approval / is paused, agents are not started (unless the human writes to them).
+    if (!this.workflow.allowWake(projectId, agent.role, reason)) return;
     if (agent.state === 'idle' || agent.state === 'error') this.setAgentState(projectId, agentName, 'queued');
     this.emit({ type: 'agent.wake', projectId, agent: agentName, reason });
   }
@@ -598,6 +631,7 @@ export class Store {
     }
     const task = this.getTask(projectId, id);
     this.emit({ type: 'task.updated', projectId, task });
+    this.workflow.onTaskChanged(task);
     return task;
   }
 
@@ -605,14 +639,20 @@ export class Store {
     const p = this.getProject(projectId);
     const to = assignee ?? this.executorOf(projectId).name;
     this.getAgent(projectId, to);
+    // With a running workflow, tasks belong to the current stage (and cannot be created while it waits).
+    const stageId = this.workflow.stageForNewTask(projectId);
+    if (stageId) {
+      const dup = this.workflow.duplicateTask(stageId, title);
+      if (dup) return dup; // retried/duplicated create_task: keep the existing open task
+    }
     const status: TaskStatus = p.autonomy === 'manual' ? 'proposed' : 'todo';
     const id = shortId('t');
     this.db
       .prepare(
-        `INSERT INTO tasks (id, project_id, title, description, status, assignee, created_by, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO tasks (id, project_id, title, description, status, assignee, created_by, stage_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(id, projectId, title, description, status, to, by, now(), now());
+      .run(id, projectId, title, description, status, to, by, stageId, now(), now());
     const task = this.getTask(projectId, id);
     this.emit({ type: 'task.updated', projectId, task });
     if (status === 'proposed') {
@@ -659,6 +699,14 @@ export class Store {
       p.kind === 'production'
         ? `Files:\n${deliverables.map((d) => `- ${d}`).join('\n')}${fmtRefs}`
         : `Branch: ${agentBranch(agent)}${deliverables.length ? `\nFiles:\n${deliverables.map((d) => `- ${d}`).join('\n')}` : ''}`;
+    // Workflow stage without "review by the other agent": the submitted result is accepted as is.
+    if (t.stageId && !this.workflow.stageDef(t.stageId).requiresReview) {
+      this.postMessage(projectId, SYSTEM, null, `Task "${t.title}" submitted — the workflow stage does not require review, result accepted.`, id, false);
+      if (p.kind === 'production') return this.acceptTask(projectId, id, false);
+      const merging = this.patchTask(projectId, id, { status: 'merge_pending' });
+      this.requestMerge(projectId, merging);
+      return merging;
+    }
     this.postMessage(projectId, agent, reviewer, `Task "${t.title}" (${id}) is ready for review — iteration ${submissions}.\n${where}\n\n${summary}`, id);
     return task;
   }
@@ -849,6 +897,7 @@ export class Store {
    * version no longer applies: it is superseded and the task goes back to the executor for resubmission.
    */
   onArtifactVersionCreated(projectId: string, artifactId: string, version: number) {
+    this.workflow.onArtifactChanged(projectId, artifactId, version);
     for (const t of this.listTasks(projectId)) {
       if (t.status !== 'merge_pending') continue;
       const ref = t.artifactVersions.find((r) => r.artifactId === artifactId && r.version < version);
@@ -908,14 +957,15 @@ export class Store {
     details: string,
     artifactVersions: ArtifactRef[] = [],
     kbVersionId: string | null = null,
+    stageId: string | null = null,
   ): Approval {
     const id = shortId('ap');
     this.db
       .prepare(
-        `INSERT INTO approvals (id, project_id, kind, requested_by, task_id, title, details, status, artifact_versions, kb_version_id, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
+        `INSERT INTO approvals (id, project_id, kind, requested_by, task_id, title, details, status, artifact_versions, kb_version_id, stage_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?, ?)`,
       )
-      .run(id, projectId, kind, requestedBy, taskId, title, details, JSON.stringify(artifactVersions), kbVersionId, now());
+      .run(id, projectId, kind, requestedBy, taskId, title, details, JSON.stringify(artifactVersions), kbVersionId, stageId, now());
     const approval = this.getApproval(id);
     this.emit({ type: 'approval.updated', projectId, approval });
     return approval;
@@ -979,6 +1029,10 @@ export class Store {
           this.patchTask(pid, task.id, { status: 'cancelled', paused_reason: '' });
           this.postMessage(pid, HUMAN, this.architectOf(pid).name, `Cancelled "${task.title}" after repeated rejections.${response ? `\n${response}` : ''}`, task.id);
         }
+        break;
+      case 'stage':
+        // The generic approval card: approve = accept the result, reject = reject it (richer choices via /api/workflow).
+        if (a.stageId) this.workflow.decide(a.stageId, ok ? 'approve' : 'reject', response, undefined, true);
         break;
       case 'knowledge': {
         if (!a.kbVersionId) break;
@@ -1085,7 +1139,8 @@ export class Store {
         ? all.filter((t) => t.assignee === agent.name && ['todo', 'in_progress', 'paused'].includes(t.status))
         : all.filter((t) => ['review', 'todo', 'in_progress', 'paused', 'proposed'].includes(t.status))
     ).map((t) => ({ id: t.id, title: t.title, status: t.status, description: t.description, reviewNotes: t.reviewNotes }));
-    if (!p.profileId) return { profile: null, knowledge: [], knowledgeIndex: [], knowledgeTotal: 0, tasks };
+    const workflow = this.workflow.contextFor(projectId);
+    if (!p.profileId) return { profile: null, knowledge: [], knowledgeIndex: [], knowledgeTotal: 0, tasks, workflow };
     const pr = this.kb.getProfile(p.profileId);
     const work = [p.goal, ...tasks.map((t) => `${t.title} ${t.description} ${t.reviewNotes}`)].join('\n');
     return {
@@ -1100,6 +1155,7 @@ export class Store {
       },
       ...this.kb.selectContext(p.profileId, agent.role, work),
       tasks,
+      workflow,
     };
   }
 
@@ -1316,6 +1372,7 @@ export class Store {
     this.db.prepare('UPDATE runs SET status = ?, finished_at = ? WHERE id = ?').run(status, now(), id);
     this.emit({ type: 'run.updated', projectId: run.projectId, run: this.getRun(id) });
     this.setAgentState(run.projectId, run.agent, status === 'error' ? 'error' : requeue ? 'queued' : 'idle');
+    this.workflow.afterTurn(run.projectId, run.agent);
   }
 }
 

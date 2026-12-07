@@ -23,7 +23,8 @@
     "test:artifacts": "tsx scripts/artifacts-flow.ts",
     "test:review": "tsx scripts/review-flow.ts",
     "test:review:live": "tsx scripts/review-live.ts",
-    "test:knowledge": "tsx scripts/knowledge-flow.ts"
+    "test:knowledge": "tsx scripts/knowledge-flow.ts",
+    "test:workflow": "tsx scripts/workflow-flow.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

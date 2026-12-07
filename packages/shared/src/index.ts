@@ -136,6 +136,8 @@ export interface Task {
   submissions: number;
   /** Why the task is paused (status 'paused'). */
   pausedReason: string;
+  /** Workflow stage this task belongs to (set automatically while a stage runs). */
+  stageId: string | null;
   /** Production: the exact artifact versions submitted for review (set by submit_for_review). */
   artifactVersions: ArtifactRef[];
   createdAt: string;
@@ -155,7 +157,8 @@ export interface Message {
 }
 
 /** knowledge: an agent-proposed knowledge-base rule waiting for the user's approval. */
-export type ApprovalKind = 'task' | 'merge' | 'question' | 'escalation' | 'knowledge';
+/** stage: a workflow approval gate (result of a stage, bound to artifact versions). */
+export type ApprovalKind = 'task' | 'merge' | 'question' | 'escalation' | 'knowledge' | 'stage';
 
 export interface Approval {
   id: string;
@@ -172,6 +175,8 @@ export interface Approval {
   artifactVersions: ArtifactRef[];
   /** knowledge approvals: the proposed knowledge-base version. */
   kbVersionId: string | null;
+  /** stage approvals: the workflow stage. */
+  stageId: string | null;
   createdAt: string;
 }
 
@@ -196,6 +201,7 @@ export interface ProjectState {
   media: Media[];
   artifacts: Artifact[];
   reviews: Review[];
+  workflow: WorkflowState | null;
 }
 
 // ---------------------------------------------------------------- providers
@@ -401,6 +407,111 @@ export interface ArtifactIngestRequest {
   path: string;
 }
 
+// ---------------------------------------------------------------- workflow
+
+/** One stage of a workflow template (sequential; order = position in the list). */
+export interface WorkflowStageDef {
+  /** Stable key, unique within the template (used for dependencies). */
+  key: string;
+  name: string;
+  description: string;
+  /** executor: tasks are executed by the executor and reviewed by the architect; architect: the architect writes the stage result itself. */
+  role: Role;
+  instructions: string;
+  /** Keys of earlier stages whose approved outputs are this stage's inputs (default: the previous stage). */
+  inputStages: string[];
+  /** Expected output artifacts, one per line (free text: name / type / format). */
+  outputs: string[];
+  acceptanceCriteria: string;
+  /** Results must pass review by the other agent (the existing review cycle). */
+  requiresReview: boolean;
+  /** The user must approve the stage result before the workflow continues. */
+  requiresApproval: boolean;
+}
+
+export interface WorkflowTemplate {
+  id: string;
+  name: string;
+  description: string;
+  stages: WorkflowStageDef[];
+  /** Incremented on every edit; runs keep the version they were created from. */
+  version: number;
+  /** Built-in templates (e.g. "media-production") — still editable. */
+  builtinKey: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const STAGE_STATUSES = ['PENDING', 'RUNNING', 'IN_REVIEW', 'WAITING_APPROVAL', 'COMPLETED', 'PAUSED', 'FAILED', 'CANCELLED', 'STALE'] as const;
+export type StageStatus = (typeof STAGE_STATUSES)[number];
+export type RunStatus = 'PENDING' | 'RUNNING' | 'PAUSED' | 'COMPLETED' | 'CANCELLED' | 'FAILED';
+
+/** A variant offered for the user to choose at an approval gate. */
+export interface StageOption {
+  key: string;
+  label: string;
+  description: string;
+  artifactIds: string[];
+}
+
+export interface WorkflowStage {
+  id: string;
+  runId: string;
+  projectId: string;
+  index: number;
+  key: string;
+  name: string;
+  status: StageStatus;
+  /** How many times the stage was started (re-runs after changes / staleness increment it). */
+  attempt: number;
+  /** Why the stage is paused / failed / stale / waiting. */
+  reason: string;
+  /** Architect-written result (architect stages) or the completion summary. */
+  resultText: string;
+  /** Artifact versions the stage produced (bound to the approval). */
+  outputVersions: ArtifactRef[];
+  /** Versions accepted when the stage completed (what later stages depend on). */
+  approvedVersions: ArtifactRef[];
+  options: StageOption[];
+  chosenOption: string | null;
+  /** Last user comment at the gate. */
+  comment: string;
+  startedAt: string | null;
+  completedAt: string | null;
+  updatedAt: string;
+}
+
+export interface WorkflowRun {
+  id: string;
+  projectId: string;
+  templateId: string;
+  templateName: string;
+  templateVersion: number;
+  /** Frozen copy of the template stages taken when the run was created. */
+  stages: WorkflowStageDef[];
+  status: RunStatus;
+  currentIndex: number;
+  reason: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface WorkflowState {
+  run: WorkflowRun;
+  stages: WorkflowStage[];
+}
+
+/** Workflow part of an agent's turn context. */
+export interface WorkflowContext {
+  templateName: string;
+  runStatus: RunStatus;
+  index: number;
+  total: number;
+  stage: WorkflowStageDef & { id: string; status: StageStatus; attempt: number; comment: string };
+  inputs: { stage: string; resultText: string; versions: ArtifactRef[] }[];
+  completed: string[];
+}
+
 // ------------------------------------------------- profiles & knowledge base
 
 export const KB_CATEGORIES = ['GUIDELINE', 'STANDARD', 'REFERENCE', 'DECISION', 'LESSON_LEARNED', 'TECHNICAL_RULE', 'QUALITY_RULE', 'OTHER'] as const;
@@ -490,6 +601,8 @@ export interface AgentContextBundle {
   knowledgeTotal: number;
   /** Open tasks relevant to this agent (requirements of the current work). */
   tasks: { id: string; title: string; status: TaskStatus; description: string; reviewNotes: string }[];
+  /** Current workflow stage, if the project runs a workflow. */
+  workflow?: WorkflowContext | null;
 }
 
 export interface ReferenceFetchRequest {
@@ -584,6 +697,8 @@ export type HubEvent =
   /** Runner instruction: download a profile reference file into the agent's working directory. */
   | { type: 'reference.fetch'; projectId: string; request: ReferenceFetchRequest }
   | { type: 'knowledge.updated'; profileId: string }
+  | { type: 'workflow.updated'; projectId: string }
+  | { type: 'templates.updated' }
   /** Runner instruction: make sure the repo exists (clone it) and report. */
   | { type: 'project.prepare'; projectId: string }
   /** Runner instruction: fetch/fast-forward base from origin, optionally push. */

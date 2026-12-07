@@ -198,6 +198,56 @@ export function openDb(path: string): DatabaseSync {
       created_at TEXT NOT NULL
     );
 
+    -- Workflow templates (sequential stages as JSON); version increments on every edit.
+    CREATE TABLE IF NOT EXISTS workflow_templates (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      stages TEXT NOT NULL DEFAULT '[]',
+      version INTEGER NOT NULL DEFAULT 1,
+      builtin_key TEXT UNIQUE,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    -- A workflow run of a project, with a frozen copy of the template's stages.
+    CREATE TABLE IF NOT EXISTS workflow_runs (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      template_id TEXT NOT NULL,
+      template_name TEXT NOT NULL,
+      template_version INTEGER NOT NULL,
+      stages_snapshot TEXT NOT NULL,
+      status TEXT NOT NULL,
+      current_index INTEGER NOT NULL DEFAULT 0,
+      reason TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS workflow_runs_project ON workflow_runs(project_id, created_at);
+
+    CREATE TABLE IF NOT EXISTS workflow_stages (
+      id TEXT PRIMARY KEY,
+      run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      idx INTEGER NOT NULL,
+      key TEXT NOT NULL,
+      name TEXT NOT NULL,
+      status TEXT NOT NULL,
+      attempt INTEGER NOT NULL DEFAULT 0,
+      reason TEXT NOT NULL DEFAULT '',
+      result_text TEXT NOT NULL DEFAULT '',
+      output_versions TEXT NOT NULL DEFAULT '[]',
+      approved_versions TEXT NOT NULL DEFAULT '[]',
+      options TEXT NOT NULL DEFAULT '[]',
+      chosen_option TEXT,
+      comment TEXT NOT NULL DEFAULT '',
+      started_at TEXT,
+      completed_at TEXT,
+      updated_at TEXT NOT NULL,
+      UNIQUE(run_id, idx)
+    );
+
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -246,4 +296,7 @@ function migrate(db: DatabaseSync) {
   // Profiles: a project may use one; knowledge approvals point at the proposed KB version.
   add('projects', 'profile_id', 'TEXT');
   add('approvals', 'kb_version_id', 'TEXT');
+  // Workflow: tasks belong to a stage; stage approval gates point at their stage.
+  add('tasks', 'stage_id', 'TEXT');
+  add('approvals', 'stage_id', 'TEXT');
 }

@@ -2,7 +2,7 @@
 //
 // Sections, in priority order (1 = wins on conflict) — stated explicitly in the prompt:
 //   1. SYSTEM PROTOCOL — mandatory, not editable: identity, hub MCP tools, task workflow, messaging, git.
-//   2. CURRENT TASKS — requirements and acceptance criteria of the work at hand (+ review notes).
+//   2. CURRENT TASKS / WORKFLOW STAGE — requirements and acceptance criteria of the work at hand (+ review notes).
 //   3. PROJECT — the project's goal/requirements.
 //   4. AGENT SETTINGS — this agent's responsibilities and operator instructions (project level).
 //   5. PROFILE — reusable profile: role instructions, general instructions, standards, quality criteria.
@@ -100,7 +100,7 @@ export interface AgentPrompt {
 export const PRIORITY_TEXT = `=== INSTRUCTION PRIORITY ===
 When instructions conflict, follow the higher one (1 = highest):
 1. SYSTEM PROTOCOL (Agent Hub)
-2. CURRENT TASKS — requirements and acceptance criteria of the task at hand, and review notes on it
+2. CURRENT TASKS and the CURRENT WORKFLOW STAGE — requirements and acceptance criteria of the work at hand, and review notes on it
 3. PROJECT requirements
 4. AGENT SETTINGS for this project (responsibilities, operator instructions)
 5. PROFILE instructions (your role's instructions before the general ones), technical standards, quality criteria
@@ -109,6 +109,41 @@ Lower levels still apply wherever they do not conflict with higher ones.`;
 
 const KB_TOOLS_TEXT = `Knowledge base tools (hub): kb_search (find rules by words), kb_list, kb_get (full text of one entry) — they only return ACTIVE, user-approved entries of this project's profile; kb_fetch_reference copies a profile reference file into .agent-hub/references/ for you to read.
 Learning from experience: review_insights lists recurring required changes from past reviews. When a problem keeps recurring, or a decision proved right and should be kept, you may propose a rule with kb_propose_rule — concise rule, rationale, category, scope, and sources (task / review / artifact ids). Only well-founded proposals, at most one or two per turn, and only while doing your normal work. Proposals take effect only after the user approves them; you can never change approved rules yourself.`;
+
+const indent = (s: string) => s.replace(/\n/g, '\n  ');
+
+/** Current workflow stage: requirements, inputs, expected outputs and what the role must do. */
+function workflowSection(c: AgentContextBundle, role: Role): string {
+  const w = c.workflow;
+  if (!w || ['COMPLETED', 'CANCELLED', 'FAILED'].includes(w.runStatus)) return '';
+  const st = w.stage;
+  const fmtInput = (i: (typeof w.inputs)[number]) => {
+    const files = i.versions.length ? i.versions.map((v) => `${v.path ?? v.name ?? v.artifactId} (${v.artifactId} v${v.version})`).join(', ') : '(no files)';
+    return `- ${i.stage}: ${files}${i.resultText ? `\n  result: ${indent(i.resultText.slice(0, 1500))}` : ''}`;
+  };
+  const inputs = w.inputs.length ? w.inputs.map(fmtInput).join('\n') : '(none)';
+  const howTo =
+    role === 'architect'
+      ? st.role === 'architect'
+        ? 'This stage is produced by you: write the stage result and call complete_stage with result_text (and options, if the user should choose between variants).'
+        : 'Plan this stage: create the tasks needed to produce the expected outputs (they are linked to the stage automatically). Review submissions as usual. When every task of the stage is accepted and the acceptance criteria are met, call complete_stage with a short summary (offer options if the user should choose between variants). Do not create tasks for later stages.'
+      : 'Work only on your tasks of this stage; register outputs as artifacts and submit them for review as usual.';
+  return [
+    '=== CURRENT WORKFLOW STAGE (priority 2) ===',
+    `Workflow "${w.templateName}": stage ${w.index + 1}/${w.total} "${st.name}" [${st.status}${st.attempt > 1 ? `, attempt ${st.attempt}` : ''}], responsible: ${st.role}.`,
+    st.description && `Goal of the stage: ${st.description}`,
+    st.instructions && `Stage instructions:\n${st.instructions}`,
+    `Inputs (approved results of earlier stages — use exactly these versions):\n${inputs}`,
+    st.outputs.length ? `Expected outputs:\n${st.outputs.map((o) => `- ${o}`).join('\n')}` : '',
+    st.acceptanceCriteria && `Acceptance criteria:\n${st.acceptanceCriteria}`,
+    `Review by the other agent: ${st.requiresReview ? 'required' : 'not required'}. User approval: ${st.requiresApproval ? 'required (the workflow waits at a gate after complete_stage)' : 'not required'}.`,
+    st.comment && `Latest user comment on this stage: ${st.comment}`,
+    w.completed.length ? `Completed stages: ${w.completed.join(', ')}` : '',
+    howTo,
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
 
 function contextSections(c: AgentContextBundle, role: Role): { tasks: string; profile: string; knowledge: string } {
   const tasks = c.tasks.length
@@ -203,6 +238,8 @@ Turn protocol:
 
   const ctx = i.context ? contextSections(i.context, agent.role) : { tasks: '', profile: '', knowledge: '' };
   const parts = [system, PRIORITY_TEXT];
+  const wfText = i.context ? workflowSection(i.context, agent.role) : '';
+  if (wfText) parts.push(wfText);
   if (ctx.tasks) parts.push(ctx.tasks);
   if (project.goal?.trim()) parts.push(`=== PROJECT REQUIREMENTS (priority 3) ===\n${project.goal.trim()}`);
   if (responsibilities) parts.push(`=== AGENT SETTINGS: RESPONSIBILITIES of ${agentLabel(agent)} (priority 4) ===\n${responsibilities}`);

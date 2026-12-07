@@ -305,3 +305,27 @@ button.fit { justify-self: start; }
 .file-btn:hover { border-color: var(--accent); }
 .import-preview { max-height: 260px; overflow: auto; display: grid; gap: 3px; background: var(--code); border-radius: 8px; padding: 8px; }
 @media (max-width: 900px) { .profiles-grid { grid-template-columns: 1fr; } .profile-list { flex-direction: row; overflow-x: auto; } }
+
+/* workflow */
+.workflow { display: grid; gap: 8px; }
+.workflow.none { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; }
+.wf-head { display: flex; justify-content: space-between; gap: 10px; flex-wrap: wrap; align-items: flex-start; }
+.wf-progress { height: 6px; background: var(--system); border-radius: 99px; overflow: hidden; }
+.wf-progress div { height: 100%; background: var(--ok); transition: width 0.3s; }
+.wf-stages { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 4px; }
+.wf-stage { display: grid; gap: 2px; min-width: 120px; text-align: left; padding: 6px 8px; flex: 0 0 auto; }
+.wf-stage .n { font-size: 11px; color: var(--muted); }
+.wf-stage .nm { font-size: 12px; font-weight: 600; }
+.wf-stage.current { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+.wf-stage.open { background: var(--bg); }
+.wf-stage .st { font-size: 11px; }
+.st.COMPLETED { color: var(--ok); }
+.st.RUNNING, .st.IN_REVIEW { color: var(--accent); }
+.st.WAITING_APPROVAL, .st.PAUSED, .st.STALE { color: var(--warn-text); }
+.st.FAILED, .st.CANCELLED { color: var(--danger); }
+.wf-detail { display: grid; gap: 6px; border-top: 1px dashed var(--border); padding-top: 8px; }
+.wf-detail a { color: var(--accent); }
+.gate { display: grid; gap: 6px; border: 1px solid var(--accent); border-radius: 8px; padding: 8px; }
+.gate .options { display: grid; gap: 4px; }
+.tpl-stage-head { display: flex; align-items: center; gap: 6px; }
+.tpl-stage-head .artifact-head { flex: 1; min-width: 0; }

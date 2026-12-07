@@ -23,6 +23,7 @@ import { AgentSettings } from './AgentSettings.tsx';
 import { ArtifactsPanel, TYPE_LABEL } from './Artifacts.tsx';
 import { ReviewHistory, reviewState } from './Reviews.tsx';
 import { ProfilesView } from './Profiles.tsx';
+import { TemplateSelect, TemplatesView, WorkflowPanel } from './Workflow.tsx';
 
 const AUTONOMY_INFO: Record<Autonomy, string> = {
   manual: 'Каждую задачу и каждое слияние / приёмку результата одобряете вы',
@@ -88,10 +89,13 @@ function Login({ onLogin }: { onLogin: (a: Auth) => void }) {
 function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
   const api = useMemo(() => new Api(auth), [auth]);
   const [projects, setProjects] = useState<Project[]>([]);
-  const [selected, setSelected] = useState<string | null>(() => (location.hash && !['#settings', '#profiles'].includes(location.hash) ? location.hash.slice(1) : null));
+  const [selected, setSelected] = useState<string | null>(() => (location.hash && !['#settings', '#profiles', '#workflows'].includes(location.hash) ? location.hash.slice(1) : null));
   const [state, setState] = useState<ProjectState | null>(null);
   const [online, setOnline] = useState(false);
-  const [view, setView] = useState<'project' | 'new' | 'settings' | 'profiles'>(() => (location.hash === '#settings' ? 'settings' : location.hash === '#profiles' ? 'profiles' : 'project'));
+  const [view, setView] = useState<'project' | 'new' | 'settings' | 'profiles' | 'workflows'>(() =>
+    location.hash === '#settings' ? 'settings' : location.hash === '#profiles' ? 'profiles' : location.hash === '#workflows' ? 'workflows' : 'project',
+  );
+  const [tplVersion, setTplVersion] = useState(0);
   /** Bumped on knowledge.updated events so the profiles view reloads. */
   const [kbVersion, setKbVersion] = useState(0);
   const creating = view === 'new';
@@ -120,10 +124,10 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
     loadSettings();
   }, [loadSettings]);
   useEffect(() => {
-    if (view === 'settings' || view === 'profiles') location.hash = view;
+    if (view === 'settings' || view === 'profiles' || view === 'workflows') location.hash = view;
   }, [view]);
   useEffect(() => {
-    if (view !== 'settings' && view !== 'profiles') location.hash = selected ?? '';
+    if (view !== 'settings' && view !== 'profiles' && view !== 'workflows') location.hash = selected ?? '';
     setState(null);
     loadState();
   }, [selected, loadState]);
@@ -136,6 +140,7 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
         if (e.type === 'hello') return;
         if (e.type === 'runner.status') setSettingsData((d) => (d ? { ...d, runner: e.status } : d));
         if (e.type === 'knowledge.updated') setKbVersion((n) => n + 1);
+        if (e.type === 'templates.updated') setTplVersion((n) => n + 1);
         if (e.type === 'settings.updated') setSettingsData((d) => (d ? { ...d, settings: e.settings } : d));
         if (e.type === 'project.updated') loadProjects();
         if (e.type === 'project.deleted') {
@@ -203,6 +208,9 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
             </div>
           ))}
         </nav>
+        <button className={`ghost nav-settings ${view === 'workflows' ? 'active' : ''}`} onClick={() => setView('workflows')}>
+          🔁 Workflow
+        </button>
         <button className={`ghost nav-settings ${view === 'profiles' ? 'active' : ''}`} onClick={() => setView('profiles')}>
           📚 Профили
         </button>
@@ -220,7 +228,9 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
             {error}
           </div>
         )}
-        {view === 'profiles' ? (
+        {view === 'workflows' ? (
+          <TemplatesView api={api} refreshKey={tplVersion} />
+        ) : view === 'profiles' ? (
           <ProfilesView api={api} refreshKey={kbVersion} onOpenProject={(id) => (setView('project'), setSelected(id))} />
         ) : view === 'settings' ? (
           <SettingsView api={api} data={settingsData} reload={loadSettings} />
@@ -288,6 +298,7 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
     baseBranch: 'main',
     autonomy: 'review' as Autonomy,
     profileId: '',
+    workflowTemplateId: '',
     architect: 'codex',
     executor: 'claude',
     maxRuns: 60,
@@ -305,6 +316,7 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
         ...f,
         kind,
         profileId: f.profileId || null,
+        workflowTemplateId: f.workflowTemplateId || null,
         repoPath: source === 'local' ? f.repoPath.trim() : '',
         repoUrl: kind === 'development' && source === 'clone' ? f.repoUrl.trim() : '',
         autoPush: kind === 'development' && source === 'clone' && f.autoPush,
@@ -433,6 +445,11 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
           </>
       )}
       <ProfileSelect api={api} value={f.profileId} onChange={(profileId) => setF({ ...f, profileId })} />
+      <label>
+        Workflow
+        <TemplateSelect api={api} value={f.workflowTemplateId} onChange={(workflowTemplateId) => setF({ ...f, workflowTemplateId })} />
+        <span className="muted small">Последовательные этапы с ревью и точками согласования. Шаблон фиксируется при создании проекта; запуск — кнопкой в проекте.</span>
+      </label>
       <div className="row">
         <label>
           Архитектор
@@ -625,11 +642,30 @@ function ProjectView({
         />
       )}
 
+      <WorkflowPanel
+        api={api}
+        projectId={p.id}
+        workflow={state.workflow ?? null}
+        tasks={tasks}
+        reviews={state.reviews ?? []}
+        artifacts={artifacts}
+        agents={agents}
+        approvals={approvals}
+        act={act}
+      />
+
       {pending.length > 0 && (
         <section className="approvals">
           <h3>Нужно ваше решение ({pending.length})</h3>
           {pending.map((a) => (
-            <ApprovalCard key={a.id} a={a} production={production} artifactUrl={(id, v) => api.artifactUrl(id, v, true)} onResolve={(decision, response) => act(() => api.post(`/api/approvals/${a.id}`, { decision, response }))} />
+            <ApprovalCard
+              key={a.id}
+              a={a}
+              production={production}
+              artifactUrl={(id, v) => api.artifactUrl(id, v, true)}
+              onResolve={(decision, response) => act(() => api.post(`/api/approvals/${a.id}`, { decision, response }))}
+              onStageDecision={(stageId, decision, comment) => act(() => api.post(`/api/workflow/stages/${stageId}/decision`, { decision, comment }))}
+            />
           ))}
         </section>
       )}
@@ -703,14 +739,17 @@ function ApprovalCard({
   production,
   artifactUrl,
   onResolve,
+  onStageDecision,
 }: {
   a: Approval;
   production: boolean;
   artifactUrl: (id: string, version: number) => string;
   onResolve: (d: 'approved' | 'rejected', r: string) => void;
+  /** Workflow gates: approve / request changes / reject. */
+  onStageDecision: (stageId: string, d: 'approve' | 'changes' | 'reject', comment: string) => void;
 }) {
   const [resp, setResp] = useState('');
-  const kind = { task: 'Новая задача', merge: production ? 'Приёмка результата' : 'Слияние', question: 'Вопрос', escalation: 'Эскалация', knowledge: 'Правило базы знаний' }[a.kind];
+  const kind = { task: 'Новая задача', merge: production ? 'Приёмка результата' : 'Слияние', question: 'Вопрос', escalation: 'Эскалация', knowledge: 'Правило базы знаний', stage: 'Согласование этапа workflow' }[a.kind];
   return (
     <div className="approval card">
       <div className="small muted">
@@ -737,6 +776,16 @@ function ApprovalCard({
           <button className="primary" onClick={() => onResolve('approved', resp)} disabled={!resp.trim()}>
             Ответить
           </button>
+        ) : a.kind === 'stage' && a.stageId ? (
+          <>
+            <button className="ghost danger" onClick={() => confirm('Отклонить результат этапа? Workflow будет приостановлен.') && onStageDecision(a.stageId!, 'reject', resp)}>
+              Отклонить
+            </button>
+            <button onClick={() => onStageDecision(a.stageId!, 'changes', resp)}>Запросить изменения</button>
+            <button className="primary" onClick={() => onStageDecision(a.stageId!, 'approve', resp)} title="Если агенты предложили варианты — выберите вариант в панели workflow">
+              Утвердить
+            </button>
+          </>
         ) : (
           <>
             <button className="ghost danger" onClick={() => onResolve('rejected', resp)}>

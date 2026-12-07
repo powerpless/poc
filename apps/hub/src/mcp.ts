@@ -316,6 +316,36 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
   );
 
   server.registerTool(
+    'get_workflow',
+    {
+      description:
+        'Workflow of the project: every stage with its status, the current stage (role, instructions, inputs with exact artifact versions, expected outputs, acceptance criteria, review / approval requirements) and the stage tasks.',
+    },
+    () =>
+      guard(() => {
+        const s = store.workflow.state(pid);
+        if (!s) return 'This project has no workflow.';
+        const ctx = store.workflow.contextFor(pid)!;
+        const tasks = store.listTasks(pid);
+        const lines = [
+          `Workflow "${s.run.templateName}" (template v${s.run.templateVersion}) — ${s.run.status}${s.run.reason ? `: ${s.run.reason}` : ''}`,
+          ...s.stages.map((st) => {
+            const own = tasks.filter((t) => t.stageId === st.id);
+            return `${st.index === s.run.currentIndex ? '→' : ' '} ${st.index + 1}. ${st.name} (key: ${st.key}) [${st.status}${st.attempt > 1 ? `, attempt ${st.attempt}` : ''}]${st.reason ? ` — ${st.reason}` : ''}${own.length ? ` · tasks: ${own.map((t) => `${t.id} ${t.status}`).join(', ')}` : ''}`;
+          }),
+          '',
+          `Current stage: ${ctx.stage.name} (responsible: ${ctx.stage.role})`,
+          ctx.stage.instructions ? `Instructions: ${ctx.stage.instructions}` : '',
+          `Inputs: ${ctx.inputs.map((i) => `${i.stage} → ${i.versions.map((v) => `${v.artifactId} v${v.version}`).join(', ') || 'text result'}`).join('; ') || '(none)'}`,
+          `Expected outputs: ${ctx.stage.outputs.join('; ') || '(not specified)'}`,
+          `Acceptance criteria: ${ctx.stage.acceptanceCriteria || '(not specified)'}`,
+          `Review by the other agent: ${ctx.stage.requiresReview ? 'yes' : 'no'}; user approval: ${ctx.stage.requiresApproval ? 'yes' : 'no'}`,
+        ];
+        return lines.filter(Boolean).join('\n');
+      }),
+  );
+
+  server.registerTool(
     'get_reviews',
     {
       description: 'Review history of a task: every decision with iteration, reviewer, assessment, score, comments, required changes and the exact artifact versions reviewed.',
@@ -389,6 +419,34 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
           const t = store.reviewTask(pid, agent.name, taskId, { decision, assessment, notes, score, comments, requiredChanges: required_changes });
           const r = store.listReviews(pid, taskId).at(-1)!;
           return `Review ${r.id} recorded (${r.decision}, iteration ${r.iteration}${r.artifactVersions.length ? `, versions ${r.artifactVersions.map((x) => `${x.artifactId} v${x.version}`).join(', ')}` : ''}). Task ${t.id} is now ${t.status}.`;
+        }),
+    );
+
+    server.registerTool(
+      'complete_stage',
+      {
+        description:
+          'Finish the CURRENT workflow stage. The backend accepts it only if the stage criteria hold (no open stage tasks, at least one accepted result, approving reviews when required). ' +
+          "Then the stage either waits for the user's approval (bound to the stage's artifact versions) or completes and the next stage starts automatically. " +
+          'For stages the architect produces itself, pass the result in result_text. Offer options when the user should choose between variants.',
+        inputSchema: {
+          summary: z.string().min(1).max(5000).describe('What was produced and how the acceptance criteria are met'),
+          result_text: z.string().max(50_000).optional().describe('The stage result itself (architect-produced stages)'),
+          options: z
+            .array(z.object({ label: z.string().min(1).max(200), description: z.string().max(2000).optional(), artifactIds: z.array(z.string()).max(50).optional() }))
+            .max(10)
+            .optional(),
+        },
+      },
+      ({ summary, result_text, options }) =>
+        guard(() => {
+          const s = store.workflow.completeStage(pid, agent.name, { summary, resultText: result_text, options });
+          const st = s.stages.find((x) => x.status === 'WAITING_APPROVAL') ?? s.stages[s.run.currentIndex];
+          return s.run.status === 'COMPLETED'
+            ? 'Stage completed — the whole workflow is complete. Report to the human.'
+            : st.status === 'WAITING_APPROVAL'
+              ? `Stage "${st.name}" is waiting for the user's approval. End your turn; you will be woken when the user decides.`
+              : `Stage completed. Next stage "${st.name}" [${st.status}] has started — plan it in this turn.`;
         }),
     );
 
