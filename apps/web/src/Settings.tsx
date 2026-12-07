@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ELEVENLABS_FORMATS } from '@agent-hub/shared';
-import type { AuthMode, ElevenLabsSettings, GitSettings, Provider, ProviderAction, ProviderSettings, ProviderStatus, RunnerStatus, Settings } from '@agent-hub/shared';
+import type { Agent, AuthMode, ElevenLabsSettings, GitSettings, Provider, ProviderAction, ProviderSettings, ProviderStatus, RunnerStatus, Settings } from '@agent-hub/shared';
 import type { Api } from './api.ts';
 
 export interface SettingsData {
@@ -33,7 +33,17 @@ const MODES: { id: AuthMode; label: string; hint: (p: Provider) => string }[] = 
   { id: 'api_key', label: 'API-ключ / прокси', hint: () => 'Ключ и, при необходимости, свой адрес API (шлюз, прокси, совместимый сервис).' },
 ];
 
-export function SettingsView({ api, data, reload }: { api: Api; data: SettingsData | null; reload: () => void }) {
+export function SettingsView({
+  api,
+  data,
+  reload,
+  onOpenAgent,
+}: {
+  api: Api;
+  data: SettingsData | null;
+  reload: () => void;
+  onOpenAgent: (projectId: string, agent: string) => void;
+}) {
   if (!data) return <div className="empty">Загрузка настроек…</div>;
   const r = data.runner;
   return (
@@ -50,6 +60,7 @@ export function SettingsView({ api, data, reload }: { api: Api; data: SettingsDa
           </div>
         </div>
       </div>
+      <AgentsOverview api={api} onOpenAgent={onOpenAgent} />
       <div className="providers">
         {(['codex', 'claude'] as Provider[]).map((p) => (
           <ProviderCard key={p} api={api} provider={p} settings={data.settings.providers[p]} status={r.providers[p]} online={r.online} onSaved={reload} />
@@ -477,6 +488,56 @@ function ElevenLabsCard({ api, el, onSaved }: { api: Api; el: ElevenLabsSettings
           Сохранить
         </button>
       </div>
+    </div>
+  );
+}
+
+type AgentRow = Agent & { projectName: string };
+
+/** Agent settings live per project; this lists them all and jumps to the editor. */
+function AgentsOverview({ api, onOpenAgent }: { api: Api; onOpenAgent: (projectId: string, agent: string) => void }) {
+  const [rows, setRows] = useState<AgentRow[] | null>(null);
+  const [err, setErr] = useState('');
+  useEffect(() => {
+    api
+      .get<AgentRow[]>('/api/agents')
+      .then(setRows)
+      .catch((e) => setErr((e as Error).message));
+  }, [api]);
+  const byProject = new Map<string, AgentRow[]>();
+  for (const r of rows ?? []) byProject.set(r.projectId, [...(byProject.get(r.projectId) ?? []), r]);
+  return (
+    <div className="card git-card agents-overview">
+      <div>
+        <h3>Агенты проектов</h3>
+        <div className="muted small">
+          Имя, роль, обязанности, системные инструкции и модель задаются для каждого проекта отдельно. Нажмите «Настроить» — откроется проект с редактором
+          агента. То же доступно в самом проекте: кнопка «⚙ настроить» на карточке агента над чатом.
+        </div>
+      </div>
+      {err && <div className="error small">{err}</div>}
+      {rows && !rows.length && <div className="muted small">Проектов пока нет — создайте проект, и здесь появятся его агенты.</div>}
+      {[...byProject.entries()].map(([pid, agents]) => (
+        <div key={pid} className="ov-project">
+          <div className="small">
+            <strong>{agents[0].projectName}</strong>
+          </div>
+          {agents.map((a) => (
+            <div key={a.id} className="ov-agent">
+              <span>
+                <strong>{a.displayName || a.name}</strong>{' '}
+                <span className="muted small">
+                  {a.role === 'architect' ? 'архитектор' : 'исполнитель'} · {a.provider === 'codex' ? 'GPT' : 'Claude'} · {a.model || 'модель по умолчанию'}
+                </span>
+                {(a.instructions || a.responsibilities !== null) && <span className="tag">свои инструкции</span>}
+              </span>
+              <button type="button" className="small" onClick={() => onOpenAgent(pid, a.name)}>
+                ⚙ Настроить
+              </button>
+            </div>
+          ))}
+        </div>
+      ))}
     </div>
   );
 }

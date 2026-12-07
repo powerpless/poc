@@ -224,3 +224,5 @@ button.fit { justify-self: start; }
 .prompt-preview { display: grid; gap: 6px; }
 .prompt-preview .log { max-height: 360px; }
 .log.locked { border-left: 3px solid var(--muted); }
+.agents-overview .ov-project { display: grid; gap: 4px; border-top: 1px dashed var(--border); padding-top: 8px; }
+.agents-overview .ov-agent { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
