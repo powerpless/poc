@@ -1,0 +1,34 @@
+# Usage (on the VPS):
+#   cp .env.example .env   # set DOMAIN and HUB_ADMIN_TOKEN
+#   docker compose -f deploy/docker-compose.yml --env-file .env up -d --build
+services:
+  hub:
+    build: ..
+    restart: unless-stopped
+    environment:
+      HUB_ADMIN_TOKEN: ${HUB_ADMIN_TOKEN:?set HUB_ADMIN_TOKEN}
+      LOG_LEVEL: info
+    volumes:
+      - hub-data:/data
+    expose:
+      - "8787"
+
+  caddy:
+    image: caddy:2
+    restart: unless-stopped
+    depends_on: [hub]
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN}
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+
+volumes:
+  hub-data:
+  caddy-data:
+  caddy-config:

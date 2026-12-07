@@ -1,0 +1,560 @@
+import { randomBytes, randomUUID } from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import {
+  HUMAN,
+  SYSTEM,
+  agentBranch,
+  type Agent,
+  type AgentWithToken,
+  type Approval,
+  type ApprovalKind,
+  type Autonomy,
+  type HubEvent,
+  type Message,
+  type Project,
+  type ProjectState,
+  type Provider,
+  type Role,
+  type Run,
+  type Task,
+  type TaskStatus,
+} from '@agent-hub/shared';
+
+type Row = Record<string, any>;
+const now = () => new Date().toISOString();
+const shortId = (p: string) => `${p}_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
+const LOG_CAP = 60_000;
+
+export class HubError extends Error {
+  constructor(message: string, public status = 400) {
+    super(message);
+  }
+}
+
+const toProject = (r: Row): Project => ({
+  id: r.id,
+  name: r.name,
+  goal: r.goal,
+  repoPath: r.repo_path,
+  baseBranch: r.base_branch,
+  autonomy: r.autonomy,
+  status: r.status,
+  maxRuns: r.max_runs,
+  runCount: r.run_count,
+  maxIterations: r.max_iterations,
+  createdAt: r.created_at,
+});
+const toAgent = (r: Row): Agent => ({
+  id: r.id,
+  projectId: r.project_id,
+  name: r.name,
+  provider: r.provider,
+  role: r.role,
+  model: r.model,
+  state: r.state,
+  lastRunAt: r.last_run_at,
+});
+const toTask = (r: Row): Task => ({
+  id: r.id,
+  projectId: r.project_id,
+  title: r.title,
+  description: r.description,
+  status: r.status,
+  assignee: r.assignee,
+  createdBy: r.created_by,
+  iterations: r.iterations,
+  reviewNotes: r.review_notes,
+  summary: r.summary,
+  createdAt: r.created_at,
+  updatedAt: r.updated_at,
+});
+const toMessage = (r: Row): Message => ({
+  id: r.id,
+  projectId: r.project_id,
+  from: r.sender,
+  to: r.recipient,
+  body: r.body,
+  taskId: r.task_id,
+  createdAt: r.created_at,
+});
+const toApproval = (r: Row): Approval => ({
+  id: r.id,
+  projectId: r.project_id,
+  kind: r.kind,
+  requestedBy: r.requested_by,
+  taskId: r.task_id,
+  title: r.title,
+  details: r.details,
+  status: r.status,
+  response: r.response,
+  createdAt: r.created_at,
+});
+const toRun = (r: Row): Run => ({
+  id: r.id,
+  projectId: r.project_id,
+  agent: r.agent,
+  reason: r.reason,
+  status: r.status,
+  log: r.log,
+  startedAt: r.started_at,
+  finishedAt: r.finished_at,
+});
+
+export interface CreateProjectInput {
+  name: string;
+  goal?: string;
+  repoPath?: string;
+  baseBranch?: string;
+  autonomy?: Autonomy;
+  maxRuns?: number;
+  maxIterations?: number;
+  architect?: { provider: Provider; name?: string; model?: string | null };
+  executor?: { provider: Provider; name?: string; model?: string | null };
+}
+
+export class Store {
+  private listeners = new Set<(e: HubEvent) => void>();
+
+  constructor(private db: DatabaseSync) {}
+
+  on(fn: (e: HubEvent) => void) {
+    this.listeners.add(fn);
+    return () => this.listeners.delete(fn);
+  }
+  private emit(e: HubEvent) {
+    for (const fn of this.listeners) fn(e);
+  }
+
+  // ---------------------------------------------------------------- projects
+
+  listProjects(): Project[] {
+    return this.db.prepare('SELECT * FROM projects ORDER BY created_at DESC').all().map(toProject);
+  }
+
+  getProject(id: string): Project {
+    const r = this.db.prepare('SELECT * FROM projects WHERE id = ?').get(id);
+    if (!r) throw new HubError('project not found', 404);
+    return toProject(r);
+  }
+
+  createProject(input: CreateProjectInput): ProjectState {
+    const id = shortId('p');
+    this.db
+      .prepare(
+        `INSERT INTO projects (id, name, goal, repo_path, base_branch, autonomy, status, max_runs, max_iterations, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 'paused', ?, ?, ?)`,
+      )
+      .run(
+        id,
+        input.name,
+        input.goal ?? '',
+        input.repoPath ?? '',
+        input.baseBranch ?? 'main',
+        input.autonomy ?? 'review',
+        input.maxRuns ?? 60,
+        input.maxIterations ?? 3,
+        now(),
+      );
+    const architect = input.architect ?? { provider: 'codex' };
+    const executor = input.executor ?? { provider: 'claude' };
+    this.addAgent(id, architect.name ?? defaultName(architect.provider), architect.provider, 'architect', architect.model ?? null);
+    this.addAgent(id, executor.name ?? defaultName(executor.provider), executor.provider, 'executor', executor.model ?? null);
+    this.postMessage(id, SYSTEM, null, `Project created. Goal:\n${input.goal ?? '(not set)'}`);
+    return this.getState(id);
+  }
+
+  updateProject(
+    id: string,
+    patch: Partial<Pick<Project, 'name' | 'goal' | 'repoPath' | 'baseBranch' | 'autonomy' | 'status' | 'maxRuns' | 'maxIterations'>>,
+  ): Project {
+    const before = this.getProject(id);
+    const cols: Record<string, string> = {
+      name: 'name',
+      goal: 'goal',
+      repoPath: 'repo_path',
+      baseBranch: 'base_branch',
+      autonomy: 'autonomy',
+      status: 'status',
+      maxRuns: 'max_runs',
+      maxIterations: 'max_iterations',
+    };
+    for (const [k, v] of Object.entries(patch)) {
+      if (v === undefined || !cols[k]) continue;
+      this.db.prepare(`UPDATE projects SET ${cols[k]} = ? WHERE id = ?`).run(v as any, id);
+    }
+    // Resuming after hitting the run cap resets the counter.
+    if (patch.status === 'running' && before.runCount >= before.maxRuns) {
+      this.db.prepare('UPDATE projects SET run_count = 0 WHERE id = ?').run(id);
+    }
+    const project = this.getProject(id);
+    this.emit({ type: 'project.updated', projectId: id, project });
+    if (before.status !== 'running' && project.status === 'running') this.kick(id);
+    return project;
+  }
+
+  deleteProject(id: string) {
+    this.db.prepare('DELETE FROM projects WHERE id = ?').run(id);
+  }
+
+  /** On (re)start wake whoever has something to do. */
+  private kick(projectId: string) {
+    const agents = this.listAgents(projectId);
+    const tasks = this.listTasks(projectId);
+    for (const a of agents) {
+      if (a.role === 'architect') {
+        const hasWork = tasks.some((t) => t.status === 'review') || !tasks.length || tasks.every((t) => ['done', 'cancelled'].includes(t.status));
+        if (hasWork) this.wake(projectId, a.name, tasks.length ? 'project resumed: review pending work / plan next steps' : 'project started: plan the work');
+      } else if (tasks.some((t) => t.assignee === a.name && ['todo', 'in_progress'].includes(t.status))) {
+        this.wake(projectId, a.name, 'project resumed: continue assigned tasks');
+      }
+      if (this.unreadCount(a) > 0) this.wake(projectId, a.name, 'unread messages');
+    }
+  }
+
+  getState(id: string): ProjectState {
+    return {
+      project: this.getProject(id),
+      agents: this.listAgents(id),
+      tasks: this.listTasks(id),
+      messages: this.listMessages(id, 500),
+      approvals: this.db.prepare('SELECT * FROM approvals WHERE project_id = ? ORDER BY created_at DESC LIMIT 100').all(id).map(toApproval),
+      runs: this.db.prepare('SELECT * FROM runs WHERE project_id = ? ORDER BY started_at DESC LIMIT 30').all(id).map(toRun),
+    };
+  }
+
+  // ------------------------------------------------------------------ agents
+
+  private addAgent(projectId: string, name: string, provider: Provider, role: Role, model: string | null) {
+    this.db
+      .prepare('INSERT INTO agents (id, project_id, name, provider, role, model, token) VALUES (?, ?, ?, ?, ?, ?, ?)')
+      .run(shortId('a'), projectId, name, provider, role, model, `ah_${randomBytes(24).toString('hex')}`);
+  }
+
+  listAgents(projectId: string): Agent[] {
+    return this.db.prepare('SELECT * FROM agents WHERE project_id = ? ORDER BY role').all(projectId).map(toAgent);
+  }
+
+  listAgentsWithTokens(projectId: string): AgentWithToken[] {
+    return this.db
+      .prepare('SELECT * FROM agents WHERE project_id = ? ORDER BY role')
+      .all(projectId)
+      .map((r) => ({ ...toAgent(r), token: r.token as string }));
+  }
+
+  getAgent(projectId: string, name: string): Agent {
+    const r = this.db.prepare('SELECT * FROM agents WHERE project_id = ? AND name = ?').get(projectId, name);
+    if (!r) throw new HubError(`agent "${name}" not found`, 404);
+    return toAgent(r);
+  }
+
+  agentByToken(token: string): Agent | null {
+    const r = this.db.prepare('SELECT * FROM agents WHERE token = ?').get(token);
+    return r ? toAgent(r) : null;
+  }
+
+  setAgentState(projectId: string, name: string, state: Agent['state']) {
+    this.db
+      .prepare(`UPDATE agents SET state = ?, last_run_at = CASE WHEN ? = 'running' THEN ? ELSE last_run_at END WHERE project_id = ? AND name = ?`)
+      .run(state, state, now(), projectId, name);
+    this.emit({ type: 'agent.updated', projectId, agent: this.getAgent(projectId, name) });
+  }
+
+  private architectOf(projectId: string): Agent {
+    const a = this.listAgents(projectId).find((x) => x.role === 'architect');
+    if (!a) throw new HubError('project has no architect');
+    return a;
+  }
+  private executorOf(projectId: string): Agent {
+    const a = this.listAgents(projectId).find((x) => x.role === 'executor');
+    if (!a) throw new HubError('project has no executor');
+    return a;
+  }
+
+  /** Ask runners to start a turn for an agent. No-op while the project is paused. */
+  wake(projectId: string, agentName: string, reason: string) {
+    const p = this.getProject(projectId);
+    if (p.status !== 'running') return;
+    if (agentName === HUMAN || agentName === SYSTEM) return;
+    const agent = this.getAgent(projectId, agentName);
+    if (agent.state === 'idle' || agent.state === 'error') this.setAgentState(projectId, agentName, 'queued');
+    this.emit({ type: 'agent.wake', projectId, agent: agentName, reason });
+  }
+
+  // ---------------------------------------------------------------- messages
+
+  listMessages(projectId: string, limit = 200): Message[] {
+    return this.db
+      .prepare('SELECT * FROM (SELECT * FROM messages WHERE project_id = ? ORDER BY id DESC LIMIT ?) ORDER BY id ASC')
+      .all(projectId, limit)
+      .map(toMessage);
+  }
+
+  postMessage(projectId: string, from: string, to: string | null, body: string, taskId: string | null = null, wake = true): Message {
+    if (to && to !== HUMAN) this.getAgent(projectId, to); // validate recipient
+    const r = this.db
+      .prepare('INSERT INTO messages (project_id, sender, recipient, body, task_id, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING *')
+      .get(projectId, from, to, body, taskId, now())!;
+    const message = toMessage(r);
+    this.emit({ type: 'message.created', projectId, message });
+    if (wake && from !== SYSTEM) {
+      const targets = to ? [to] : this.listAgents(projectId).map((a) => a.name).filter((n) => n !== from);
+      for (const t of targets) this.wake(projectId, t, `new message from ${from}`);
+    }
+    return message;
+  }
+
+  private unreadCount(agent: Agent): number {
+    const r = this.db
+      .prepare(
+        `SELECT COUNT(*) AS n FROM messages m JOIN agents a ON a.id = ?
+         WHERE m.project_id = a.project_id AND m.id > a.inbox_cursor
+           AND m.sender != a.name AND (m.recipient = a.name OR m.recipient IS NULL) AND m.sender != 'system'`,
+      )
+      .get(agent.id)!;
+    return Number(r.n);
+  }
+
+  readInbox(agent: Agent): Message[] {
+    const cursor = Number(this.db.prepare('SELECT inbox_cursor FROM agents WHERE id = ?').get(agent.id)!.inbox_cursor);
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM messages WHERE project_id = ? AND id > ? AND sender != ?
+           AND (recipient = ? OR recipient IS NULL) ORDER BY id ASC LIMIT 100`,
+      )
+      .all(agent.projectId, cursor, agent.name, agent.name)
+      .map(toMessage);
+    if (rows.length) this.db.prepare('UPDATE agents SET inbox_cursor = ? WHERE id = ?').run(rows.at(-1)!.id, agent.id);
+    return rows;
+  }
+
+  // ------------------------------------------------------------------- tasks
+
+  listTasks(projectId: string): Task[] {
+    return this.db.prepare('SELECT * FROM tasks WHERE project_id = ? ORDER BY created_at ASC').all(projectId).map(toTask);
+  }
+
+  getTask(projectId: string, id: string): Task {
+    const r = this.db.prepare('SELECT * FROM tasks WHERE project_id = ? AND id = ?').get(projectId, id);
+    if (!r) throw new HubError(`task ${id} not found`, 404);
+    return toTask(r);
+  }
+
+  private patchTask(projectId: string, id: string, patch: Partial<Record<'status' | 'assignee' | 'iterations' | 'review_notes' | 'summary', any>>): Task {
+    for (const [k, v] of Object.entries(patch)) {
+      this.db.prepare(`UPDATE tasks SET ${k} = ?, updated_at = ? WHERE project_id = ? AND id = ?`).run(v, now(), projectId, id);
+    }
+    const task = this.getTask(projectId, id);
+    this.emit({ type: 'task.updated', projectId, task });
+    return task;
+  }
+
+  createTask(projectId: string, by: string, title: string, description: string, assignee?: string): Task {
+    const p = this.getProject(projectId);
+    const to = assignee ?? this.executorOf(projectId).name;
+    this.getAgent(projectId, to);
+    const status: TaskStatus = p.autonomy === 'manual' ? 'proposed' : 'todo';
+    const id = shortId('t');
+    this.db
+      .prepare(
+        `INSERT INTO tasks (id, project_id, title, description, status, assignee, created_by, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, projectId, title, description, status, to, by, now(), now());
+    const task = this.getTask(projectId, id);
+    this.emit({ type: 'task.updated', projectId, task });
+    if (status === 'proposed') {
+      this.createApproval(projectId, 'task', by, id, `New task: ${title}`, description);
+    } else {
+      this.wake(projectId, to, `task assigned: ${title}`);
+    }
+    return task;
+  }
+
+  claimTask(projectId: string, agent: string, id: string): Task {
+    const t = this.getTask(projectId, id);
+    if (t.status !== 'todo' && t.status !== 'in_progress') throw new HubError(`task is ${t.status}, cannot claim`);
+    return this.patchTask(projectId, id, { status: 'in_progress', assignee: agent });
+  }
+
+  submitForReview(projectId: string, agent: string, id: string, summary: string): Task {
+    const t = this.getTask(projectId, id);
+    if (t.assignee !== agent) throw new HubError('only the assignee can submit this task');
+    if (!['todo', 'in_progress'].includes(t.status)) throw new HubError(`task is ${t.status}`);
+    const task = this.patchTask(projectId, id, { status: 'review', summary });
+    const reviewer = t.createdBy !== HUMAN ? t.createdBy : this.architectOf(projectId).name;
+    this.postMessage(
+      projectId,
+      agent,
+      reviewer,
+      `Task "${t.title}" (${id}) is ready for review on branch ${agentBranch(agent)}.\n\n${summary}`,
+      id,
+    );
+    return task;
+  }
+
+  reviewTask(projectId: string, reviewer: string, id: string, decision: 'approve' | 'reject', notes: string): Task {
+    const p = this.getProject(projectId);
+    const t = this.getTask(projectId, id);
+    if (t.status !== 'review') throw new HubError(`task is ${t.status}, not in review`);
+    if (decision === 'approve') {
+      const task = this.patchTask(projectId, id, { status: 'merge_pending', review_notes: notes });
+      if (p.autonomy === 'manual' || p.autonomy === 'review') {
+        this.createApproval(projectId, 'merge', reviewer, id, `Merge "${t.title}" into ${p.baseBranch}`, `Reviewer notes:\n${notes}\n\nExecutor summary:\n${t.summary}`);
+      } else {
+        this.requestMerge(projectId, task);
+      }
+      return task;
+    }
+    const iterations = t.iterations + 1;
+    if (iterations >= p.maxIterations) {
+      const task = this.patchTask(projectId, id, { status: 'todo', iterations, review_notes: notes });
+      this.createApproval(
+        projectId,
+        'escalation',
+        SYSTEM,
+        id,
+        `Task "${t.title}" rejected ${iterations}x — continue?`,
+        `Latest review notes from ${reviewer}:\n${notes}\n\nApprove = give the executor another round, reject = cancel the task.`,
+      );
+      return task;
+    }
+    const task = this.patchTask(projectId, id, { status: 'todo', iterations, review_notes: notes });
+    this.postMessage(projectId, reviewer, t.assignee, `Changes requested on "${t.title}" (${id}):\n${notes}`, id);
+    return task;
+  }
+
+  private requestMerge(projectId: string, task: Task) {
+    this.emit({ type: 'task.merge', projectId, taskId: task.id, branch: agentBranch(task.assignee ?? 'unknown') });
+  }
+
+  /** Called by the runner after attempting a merge. */
+  mergeResult(projectId: string, taskId: string, ok: boolean, info: string) {
+    const t = this.getTask(projectId, taskId);
+    if (ok) {
+      this.patchTask(projectId, taskId, { status: 'done' });
+      this.postMessage(projectId, SYSTEM, null, `Task "${t.title}" merged.\n${info}`, taskId, false);
+      this.wake(projectId, this.architectOf(projectId).name, `task merged: ${t.title} — plan next step`);
+    } else {
+      this.patchTask(projectId, taskId, { status: 'todo' });
+      this.postMessage(projectId, SYSTEM, t.assignee, `Merge of "${t.title}" failed — resolve conflicts with ${this.getProject(projectId).baseBranch} on your branch and resubmit.\n${info}`, taskId);
+    }
+  }
+
+  cancelTask(projectId: string, id: string): Task {
+    return this.patchTask(projectId, id, { status: 'cancelled' });
+  }
+
+  // --------------------------------------------------------------- approvals
+
+  createApproval(projectId: string, kind: ApprovalKind, requestedBy: string, taskId: string | null, title: string, details: string): Approval {
+    const id = shortId('ap');
+    this.db
+      .prepare(
+        `INSERT INTO approvals (id, project_id, kind, requested_by, task_id, title, details, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+      )
+      .run(id, projectId, kind, requestedBy, taskId, title, details, now());
+    const approval = this.getApproval(id);
+    this.emit({ type: 'approval.updated', projectId, approval });
+    return approval;
+  }
+
+  getApproval(id: string): Approval {
+    const r = this.db.prepare('SELECT * FROM approvals WHERE id = ?').get(id);
+    if (!r) throw new HubError('approval not found', 404);
+    return toApproval(r);
+  }
+
+  resolveApproval(id: string, decision: 'approved' | 'rejected', response = ''): Approval {
+    const a = this.getApproval(id);
+    if (a.status !== 'pending') throw new HubError('approval already resolved');
+    this.db.prepare('UPDATE approvals SET status = ?, response = ? WHERE id = ?').run(decision, response, id);
+    const approval = this.getApproval(id);
+    this.emit({ type: 'approval.updated', projectId: a.projectId, approval });
+    const pid = a.projectId;
+    const ok = decision === 'approved';
+    const task = a.taskId ? this.getTask(pid, a.taskId) : null;
+
+    switch (a.kind) {
+      case 'task':
+        if (!task) break;
+        if (ok) {
+          this.patchTask(pid, task.id, { status: 'todo' });
+          this.wake(pid, task.assignee!, `task approved: ${task.title}`);
+        } else {
+          this.patchTask(pid, task.id, { status: 'cancelled' });
+          this.postMessage(pid, HUMAN, a.requestedBy, `I rejected task "${task.title}".${response ? `\n${response}` : ''}`, task.id);
+        }
+        break;
+      case 'merge':
+        if (!task) break;
+        if (ok) this.requestMerge(pid, task);
+        else {
+          this.patchTask(pid, task.id, { status: 'todo', review_notes: response });
+          this.postMessage(pid, HUMAN, task.assignee, `Merge of "${task.title}" was declined.${response ? `\n${response}` : ''}`, task.id);
+        }
+        break;
+      case 'escalation':
+        if (!task) break;
+        if (ok) {
+          this.patchTask(pid, task.id, { iterations: 0 });
+          this.postMessage(pid, HUMAN, task.assignee, `Another round on "${task.title}". Review notes:\n${task.reviewNotes}${response ? `\n\nFrom me: ${response}` : ''}`, task.id);
+        } else {
+          this.patchTask(pid, task.id, { status: 'cancelled' });
+          this.postMessage(pid, HUMAN, this.architectOf(pid).name, `Cancelled "${task.title}" after repeated rejections.${response ? `\n${response}` : ''}`, task.id);
+        }
+        break;
+      case 'question':
+        this.postMessage(pid, HUMAN, a.requestedBy, `Answer to "${a.title}":\n${response || (ok ? 'yes' : 'no')}`, a.taskId);
+        break;
+    }
+    return approval;
+  }
+
+  // -------------------------------------------------------------------- runs
+
+  startRun(projectId: string, agent: string, reason: string): Run | null {
+    const p = this.getProject(projectId);
+    if (p.status !== 'running') return null;
+    if (p.runCount >= p.maxRuns) {
+      this.updateProject(projectId, { status: 'paused' });
+      this.postMessage(projectId, SYSTEM, HUMAN, `Run limit (${p.maxRuns}) reached — project paused. Resume to continue.`, null, false);
+      return null;
+    }
+    this.db.prepare('UPDATE projects SET run_count = run_count + 1 WHERE id = ?').run(projectId);
+    this.emit({ type: 'project.updated', projectId, project: this.getProject(projectId) });
+    const id = shortId('r');
+    this.db
+      .prepare(`INSERT INTO runs (id, project_id, agent, reason, status, started_at) VALUES (?, ?, ?, ?, 'running', ?)`)
+      .run(id, projectId, agent, reason, now());
+    this.setAgentState(projectId, agent, 'running');
+    const run = this.getRun(id);
+    this.emit({ type: 'run.updated', projectId, run });
+    return run;
+  }
+
+  getRun(id: string): Run {
+    const r = this.db.prepare('SELECT * FROM runs WHERE id = ?').get(id);
+    if (!r) throw new HubError('run not found', 404);
+    return toRun(r);
+  }
+
+  appendRunLog(id: string, chunk: string) {
+    const run = this.getRun(id);
+    let log = run.log + chunk;
+    if (log.length > LOG_CAP) log = '…' + log.slice(-LOG_CAP);
+    this.db.prepare('UPDATE runs SET log = ? WHERE id = ?').run(log, id);
+    this.emit({ type: 'run.updated', projectId: run.projectId, run: { ...run, log } });
+  }
+
+  finishRun(id: string, status: 'ok' | 'error', requeue: boolean) {
+    const run = this.getRun(id);
+    this.db.prepare('UPDATE runs SET status = ?, finished_at = ? WHERE id = ?').run(status, now(), id);
+    this.emit({ type: 'run.updated', projectId: run.projectId, run: this.getRun(id) });
+    this.setAgentState(run.projectId, run.agent, status === 'error' ? 'error' : requeue ? 'queued' : 'idle');
+  }
+}
+
+function defaultName(p: Provider) {
+  return p === 'codex' ? 'gpt' : 'claude';
+}

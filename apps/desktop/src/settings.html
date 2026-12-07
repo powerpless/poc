@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'unsafe-inline'; script-src 'unsafe-inline'" />
+    <title>Agent Hub — настройки</title>
+    <style>
+      :root { --bg: #f6f7f9; --panel: #fff; --text: #16181d; --muted: #6b7280; --border: #e3e6eb; --accent: #4f46e5; --danger: #dc2626; }
+      @media (prefers-color-scheme: dark) {
+        :root { --bg: #0f1115; --panel: #171a21; --text: #e6e8ec; --muted: #8b93a1; --border: #262b35; --accent: #818cf8; --danger: #f87171; }
+      }
+      * { box-sizing: border-box; }
+      body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 system-ui, 'Segoe UI', sans-serif; display: grid; place-items: center; min-height: 100vh; padding: 16px; }
+      form { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 20px; width: min(520px, 100%); display: grid; gap: 12px; }
+      label { display: grid; gap: 4px; font-size: 13px; }
+      input { font: inherit; color: inherit; background: var(--bg); border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+      .check { display: flex; gap: 8px; align-items: center; }
+      button { font: inherit; padding: 8px 14px; border-radius: 8px; border: 0; background: var(--accent); color: #fff; cursor: pointer; }
+      .muted { color: var(--muted); font-size: 12px; }
+      .error { color: var(--danger); }
+      h1 { margin: 0; font-size: 20px; }
+    </style>
+  </head>
+  <body>
+    <form id="f">
+      <h1>Agent Hub</h1>
+      <label>Адрес хаба
+        <input name="hubUrl" required placeholder="https://hub.example.com" />
+      </label>
+      <label>Токен администратора
+        <input name="token" type="password" required />
+      </label>
+      <label class="check"><input name="runnerEnabled" type="checkbox" /> Запускать агентов на этом компьютере (runner)</label>
+      <div class="muted">Runner использует установленные и залогиненные здесь <code>codex</code> и <code>claude</code>.</div>
+      <label>Папка для новых проектов и worktree
+        <input name="workspace" required />
+      </label>
+      <div id="err" class="error"></div>
+      <button>Сохранить и подключиться</button>
+    </form>
+    <script>
+      const f = document.getElementById('f');
+      window.agentHub.getConfig().then((c) => {
+        f.hubUrl.value = c.hubUrl; f.token.value = c.token; f.workspace.value = c.workspace; f.runnerEnabled.checked = c.runnerEnabled;
+      });
+      f.onsubmit = async (e) => {
+        e.preventDefault();
+        document.getElementById('err').textContent = '';
+        const r = await window.agentHub.saveConfig({
+          hubUrl: f.hubUrl.value.trim(), token: f.token.value.trim(), workspace: f.workspace.value.trim(), runnerEnabled: f.runnerEnabled.checked,
+        });
+        if (!r.ok) document.getElementById('err').textContent = r.error;
+      };
+    </script>
+  </body>
+</html>

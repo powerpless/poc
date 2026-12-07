@@ -1,0 +1,24 @@
+{
+  "name": "agent-hub",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "dev:hub": "tsx watch --env-file-if-exists=.env apps/hub/src/index.ts",
+    "dev:web": "npm run dev -w @agent-hub/web",
+    "hub": "tsx --env-file-if-exists=.env apps/hub/src/index.ts",
+    "runner": "tsx --env-file-if-exists=.env packages/runner/src/cli.ts",
+    "build": "npm run build -w @agent-hub/web",
+    "smoke": "tsx scripts/smoke.ts",
+    "typecheck": "tsc -p apps/hub && tsc -p packages/runner"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.11",
+    "tsx": "^4.23.15",
+    "typescript": "^5.9.3"
+  }
+}

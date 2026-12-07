@@ -1,0 +1,5 @@
+# Automatic HTTPS (Let's Encrypt) for your domain. Point the domain's A record at the VPS first.
+{$DOMAIN} {
+	encode zstd gzip
+	reverse_proxy hub:8787
+}

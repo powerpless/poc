@@ -1,0 +1,529 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  AUTONOMY_LEVELS,
+  HUMAN,
+  type Approval,
+  type Autonomy,
+  type Project,
+  type ProjectState,
+  type Run,
+  type Task,
+  type TaskStatus,
+} from '@agent-hub/shared';
+import { Api, loadAuth, saveAuth, type Auth } from './api.ts';
+
+const AUTONOMY_INFO: Record<Autonomy, string> = {
+  manual: 'Каждую задачу и каждое слияние одобряете вы',
+  review: 'Задачи идут сами, слияния — после вашего одобрения',
+  auto: 'Всё автоматически, вы только наблюдаете',
+  bypass: 'Без песочницы и проверок. Только в изолированной среде!',
+};
+
+const STATUS_LABEL: Record<TaskStatus, string> = {
+  proposed: 'Предложена',
+  todo: 'К работе',
+  in_progress: 'В работе',
+  review: 'На ревью',
+  merge_pending: 'Ждёт слияния',
+  done: 'Готово',
+  cancelled: 'Отменена',
+};
+
+export function App() {
+  const [auth, setAuth] = useState<Auth | null>(loadAuth);
+  if (!auth) return <Login onLogin={(a) => (saveAuth(a), setAuth(a))} />;
+  return <Shell auth={auth} onLogout={() => (saveAuth(null), setAuth(null))} />;
+}
+
+// ------------------------------------------------------------------- login
+
+function Login({ onLogin }: { onLogin: (a: Auth) => void }) {
+  const [hubUrl, setHubUrl] = useState('');
+  const [token, setToken] = useState('');
+  const [err, setErr] = useState('');
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setErr('');
+    try {
+      await new Api({ hubUrl, token }).get('/api/projects');
+      onLogin({ hubUrl, token });
+    } catch (x) {
+      setErr((x as Error).message);
+    }
+  };
+  return (
+    <div className="login">
+      <form className="card" onSubmit={submit}>
+        <h1>Agent Hub</h1>
+        <label>
+          Адрес хаба <span className="muted">(пусто = этот сайт)</span>
+          <input value={hubUrl} onChange={(e) => setHubUrl(e.target.value)} placeholder="https://hub.example.com" />
+        </label>
+        <label>
+          Токен администратора
+          <input type="password" value={token} onChange={(e) => setToken(e.target.value)} autoFocus />
+        </label>
+        {err && <div className="error">{err}</div>}
+        <button className="primary">Войти</button>
+      </form>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------------- shell
+
+function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
+  const api = useMemo(() => new Api(auth), [auth]);
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [selected, setSelected] = useState<string | null>(() => location.hash.slice(1) || null);
+  const [state, setState] = useState<ProjectState | null>(null);
+  const [online, setOnline] = useState(false);
+  const [creating, setCreating] = useState(false);
+  const [error, setError] = useState('');
+  const selectedRef = useRef(selected);
+  selectedRef.current = selected;
+
+  const loadProjects = useCallback(() => api.get<Project[]>('/api/projects').then(setProjects).catch((e) => setError(e.message)), [api]);
+  const loadState = useCallback(async () => {
+    const id = selectedRef.current;
+    if (!id) return setState(null);
+    try {
+      setState(await api.get<ProjectState>(`/api/projects/${id}`));
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  }, [api]);
+
+  useEffect(() => {
+    loadProjects();
+  }, [loadProjects]);
+  useEffect(() => {
+    location.hash = selected ?? '';
+    setState(null);
+    loadState();
+  }, [selected, loadState]);
+
+  // Live updates: coalesce bursts of events into one refetch.
+  useEffect(() => {
+    let t: ReturnType<typeof setTimeout> | undefined;
+    return api.subscribe(
+      (e) => {
+        if (e.type === 'hello') return;
+        if (e.type === 'project.updated') loadProjects();
+        if ('projectId' in e && e.projectId === selectedRef.current) {
+          clearTimeout(t);
+          t = setTimeout(loadState, 150);
+        }
+      },
+      (on) => {
+        setOnline(on);
+        if (on) loadState();
+      },
+    );
+  }, [api, loadProjects, loadState]);
+
+  const act = async (fn: () => Promise<unknown>) => {
+    setError('');
+    try {
+      await fn();
+      await loadState();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
+
+  return (
+    <div className="shell">
+      <aside className="sidebar">
+        <div className="brand">
+          <span>Agent Hub</span>
+          <span className={`dot ${online ? 'on' : ''}`} title={online ? 'Подключено' : 'Нет связи'} />
+        </div>
+        <button className="primary" onClick={() => setCreating(true)}>
+          + Новый проект
+        </button>
+        <nav>
+          {projects.map((p) => (
+            <button key={p.id} className={`proj ${p.id === selected ? 'active' : ''}`} onClick={() => (setCreating(false), setSelected(p.id))}>
+              <span className={`badge ${p.status}`}>{p.status === 'running' ? '●' : '❚❚'}</span>
+              <span className="name">{p.name}</span>
+            </button>
+          ))}
+        </nav>
+        <button className="ghost" onClick={onLogout}>
+          Выйти
+        </button>
+      </aside>
+      <main>
+        {error && (
+          <div className="error banner" onClick={() => setError('')}>
+            {error}
+          </div>
+        )}
+        {creating ? (
+          <NewProject
+            api={api}
+            onCreated={(id) => {
+              setCreating(false);
+              loadProjects();
+              setSelected(id);
+            }}
+            onCancel={() => setCreating(false)}
+          />
+        ) : state ? (
+          <ProjectView api={api} state={state} act={act} onDeleted={() => (setSelected(null), loadProjects())} />
+        ) : (
+          <div className="empty">Выберите проект слева или создайте новый.</div>
+        )}
+      </main>
+    </div>
+  );
+}
+
+// ------------------------------------------------------------- new project
+
+function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: string) => void; onCancel: () => void }) {
+  const [f, setF] = useState({
+    name: '',
+    goal: '',
+    repoPath: '',
+    baseBranch: 'main',
+    autonomy: 'review' as Autonomy,
+    architect: 'codex',
+    executor: 'claude',
+    maxRuns: 60,
+    maxIterations: 3,
+  });
+  const [err, setErr] = useState('');
+  const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) =>
+    setF({ ...f, [k]: e.target.type === 'number' ? Number(e.target.value) : e.target.value });
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    try {
+      const s = await api.post<ProjectState>('/api/projects', {
+        ...f,
+        architect: { provider: f.architect },
+        executor: { provider: f.executor },
+      });
+      onCreated(s.project.id);
+    } catch (x) {
+      setErr((x as Error).message);
+    }
+  };
+  return (
+    <form className="card form" onSubmit={submit}>
+      <h2>Новый проект</h2>
+      <label>
+        Название
+        <input value={f.name} onChange={set('name')} required autoFocus />
+      </label>
+      <label>
+        Цель — что должно получиться
+        <textarea rows={6} value={f.goal} onChange={set('goal')} placeholder="Опишите продукт, ограничения, стек, критерии готовности…" />
+      </label>
+      <div className="row">
+        <label>
+          Путь к репозиторию на машине runner'а
+          <input value={f.repoPath} onChange={set('repoPath')} placeholder="пусто = создать новый" />
+        </label>
+        <label>
+          Базовая ветка
+          <input value={f.baseBranch} onChange={set('baseBranch')} />
+        </label>
+      </div>
+      <div className="row">
+        <label>
+          Архитектор
+          <select value={f.architect} onChange={set('architect')}>
+            <option value="codex">GPT (Codex)</option>
+            <option value="claude">Claude</option>
+          </select>
+        </label>
+        <label>
+          Исполнитель
+          <select value={f.executor} onChange={set('executor')}>
+            <option value="claude">Claude</option>
+            <option value="codex">GPT (Codex)</option>
+          </select>
+        </label>
+      </div>
+      <label>
+        Автономность
+        <select value={f.autonomy} onChange={set('autonomy')}>
+          {AUTONOMY_LEVELS.map((a) => (
+            <option key={a} value={a}>
+              {a} — {AUTONOMY_INFO[a]}
+            </option>
+          ))}
+        </select>
+      </label>
+      <div className="row">
+        <label>
+          Лимит запусков агентов
+          <input type="number" min={1} value={f.maxRuns} onChange={set('maxRuns')} />
+        </label>
+        <label>
+          Отказов на ревью до эскалации
+          <input type="number" min={1} value={f.maxIterations} onChange={set('maxIterations')} />
+        </label>
+      </div>
+      {err && <div className="error">{err}</div>}
+      <div className="actions">
+        <button type="button" className="ghost" onClick={onCancel}>
+          Отмена
+        </button>
+        <button className="primary">Создать</button>
+      </div>
+    </form>
+  );
+}
+
+// ------------------------------------------------------------ project view
+
+function ProjectView({ api, state, act, onDeleted }: { api: Api; state: ProjectState; act: (fn: () => Promise<unknown>) => void; onDeleted: () => void }) {
+  const { project: p, agents, tasks, messages, approvals, runs } = state;
+  const base = `/api/projects/${p.id}`;
+  const pending = approvals.filter((a) => a.status === 'pending');
+  const [tab, setTab] = useState<'chat' | 'tasks' | 'runs'>('chat');
+
+  return (
+    <div className="project">
+      <header className="phead">
+        <div>
+          <h2>{p.name}</h2>
+          <div className="muted small">
+            {p.repoPath || 'репозиторий будет создан runner’ом'} · {p.baseBranch} · запусков {p.runCount}/{p.maxRuns}
+          </div>
+        </div>
+        <div className="controls">
+          <select value={p.autonomy} onChange={(e) => act(() => api.patch(base, { autonomy: e.target.value }))} title={AUTONOMY_INFO[p.autonomy]}>
+            {AUTONOMY_LEVELS.map((a) => (
+              <option key={a} value={a}>
+                {a}
+              </option>
+            ))}
+          </select>
+          {p.status === 'running' ? (
+            <button onClick={() => act(() => api.patch(base, { status: 'paused' }))}>❚❚ Пауза</button>
+          ) : (
+            <button className="primary" onClick={() => act(() => api.patch(base, { status: 'running' }))}>
+              ▶ Запустить
+            </button>
+          )}
+          <button
+            className="ghost danger"
+            onClick={() => confirm(`Удалить проект «${p.name}» из хаба? Репозиторий на диске не трогается.`) && act(() => api.del(base).then(onDeleted))}
+          >
+            Удалить
+          </button>
+        </div>
+      </header>
+      {p.autonomy === 'bypass' && <div className="warn">Режим bypass: агенты выполняют любые команды без песочницы.</div>}
+
+      <div className="agents">
+        {agents.map((a) => (
+          <div key={a.id} className={`agent ${a.state}`}>
+            <strong>{a.name}</strong>
+            <span className="muted small">
+              {a.role === 'architect' ? 'архитектор' : 'исполнитель'} · {a.provider}
+            </span>
+            <span className={`state ${a.state}`}>{a.state}</span>
+            <button className="ghost small" onClick={() => act(() => api.post(`${base}/agents/${a.name}/wake`))} disabled={p.status !== 'running'}>
+              разбудить
+            </button>
+          </div>
+        ))}
+      </div>
+
+      {pending.length > 0 && (
+        <section className="approvals">
+          <h3>Нужно ваше решение ({pending.length})</h3>
+          {pending.map((a) => (
+            <ApprovalCard key={a.id} a={a} onResolve={(decision, response) => act(() => api.post(`/api/approvals/${a.id}`, { decision, response }))} />
+          ))}
+        </section>
+      )}
+
+      <div className="tabs">
+        <button className={tab === 'chat' ? 'active' : ''} onClick={() => setTab('chat')}>
+          Переписка
+        </button>
+        <button className={tab === 'tasks' ? 'active' : ''} onClick={() => setTab('tasks')}>
+          Задачи ({tasks.filter((t) => !['done', 'cancelled'].includes(t.status)).length})
+        </button>
+        <button className={tab === 'runs' ? 'active' : ''} onClick={() => setTab('runs')}>
+          Запуски
+        </button>
+      </div>
+
+      <div className="split">
+        <div className={`pane ${tab === 'chat' ? 'show' : ''}`}>
+          <Chat messages={messages} agents={agents.map((a) => a.name)} onSend={(to, body) => act(() => api.post(`${base}/messages`, { to, body }))} />
+        </div>
+        <div className={`pane ${tab === 'tasks' ? 'show' : ''}`}>
+          <Tasks tasks={tasks} onCancel={(id) => act(() => api.post(`${base}/tasks/${id}/cancel`))} onCreate={(title, description) => act(() => api.post(`${base}/tasks`, { title, description }))} />
+        </div>
+        <div className={`pane ${tab === 'runs' ? 'show' : ''}`}>
+          <Runs runs={runs} />
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function ApprovalCard({ a, onResolve }: { a: Approval; onResolve: (d: 'approved' | 'rejected', r: string) => void }) {
+  const [resp, setResp] = useState('');
+  const kind = { task: 'Новая задача', merge: 'Слияние', question: 'Вопрос', escalation: 'Эскалация' }[a.kind];
+  return (
+    <div className="approval card">
+      <div className="small muted">
+        {kind} · от {a.requestedBy}
+      </div>
+      <strong>{a.title}</strong>
+      {a.details && <pre className="details">{a.details}</pre>}
+      <textarea rows={2} placeholder={a.kind === 'question' ? 'Ваш ответ…' : 'Комментарий (необязательно)'} value={resp} onChange={(e) => setResp(e.target.value)} />
+      <div className="actions">
+        {a.kind === 'question' ? (
+          <button className="primary" onClick={() => onResolve('approved', resp)} disabled={!resp.trim()}>
+            Ответить
+          </button>
+        ) : (
+          <>
+            <button className="ghost danger" onClick={() => onResolve('rejected', resp)}>
+              Отклонить
+            </button>
+            <button className="primary" onClick={() => onResolve('approved', resp)}>
+              Одобрить
+            </button>
+          </>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function Chat({ messages, agents, onSend }: { messages: ProjectState['messages']; agents: string[]; onSend: (to: string | null, body: string) => void }) {
+  const [to, setTo] = useState<string>(agents[0] ?? '');
+  const [body, setBody] = useState('');
+  const end = useRef<HTMLDivElement>(null);
+  useEffect(() => end.current?.scrollIntoView({ block: 'end' }), [messages.length]);
+  const send = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!body.trim()) return;
+    onSend(to || null, body.trim());
+    setBody('');
+  };
+  return (
+    <div className="chat">
+      <div className="msgs">
+        {messages.map((m) => (
+          <div key={m.id} className={`msg from-${m.from === HUMAN ? 'human' : m.from === 'system' ? 'system' : 'agent'}`}>
+            <div className="meta">
+              <strong>{m.from}</strong> → {m.to ?? 'все'} · {new Date(m.createdAt).toLocaleTimeString()}
+              {m.taskId && <span className="tag">{m.taskId}</span>}
+            </div>
+            <div className="body">{m.body}</div>
+          </div>
+        ))}
+        <div ref={end} />
+      </div>
+      <form className="composer" onSubmit={send}>
+        <select value={to} onChange={(e) => setTo(e.target.value)}>
+          {agents.map((a) => (
+            <option key={a} value={a}>
+              → {a}
+            </option>
+          ))}
+          <option value="">→ все</option>
+        </select>
+        <textarea
+          rows={2}
+          value={body}
+          onChange={(e) => setBody(e.target.value)}
+          onKeyDown={(e) => e.key === 'Enter' && (e.ctrlKey || e.metaKey) && send(e)}
+          placeholder="Сообщение агентам (Ctrl+Enter)"
+        />
+        <button className="primary">Отправить</button>
+      </form>
+    </div>
+  );
+}
+
+function Tasks({ tasks, onCancel, onCreate }: { tasks: Task[]; onCancel: (id: string) => void; onCreate: (t: string, d: string) => void }) {
+  const [title, setTitle] = useState('');
+  const [desc, setDesc] = useState('');
+  const order: TaskStatus[] = ['proposed', 'review', 'merge_pending', 'in_progress', 'todo', 'done', 'cancelled'];
+  const sorted = [...tasks].sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status));
+  return (
+    <div className="tasks">
+      {sorted.length === 0 && <div className="muted">Задач пока нет — архитектор создаст их после запуска.</div>}
+      {sorted.map((t) => (
+        <details key={t.id} className={`task ${t.status}`}>
+          <summary>
+            <span className={`pill ${t.status}`}>{STATUS_LABEL[t.status]}</span>
+            <span className="title">{t.title}</span>
+            <span className="muted small">
+              → {t.assignee} {t.iterations > 0 && `· отказов ${t.iterations}`}
+            </span>
+          </summary>
+          <div className="small muted">
+            {t.id} · создал {t.createdBy}
+          </div>
+          {t.description && <pre className="details">{t.description}</pre>}
+          {t.summary && (
+            <>
+              <div className="small muted">Отчёт исполнителя</div>
+              <pre className="details">{t.summary}</pre>
+            </>
+          )}
+          {t.reviewNotes && (
+            <>
+              <div className="small muted">Замечания ревью</div>
+              <pre className="details">{t.reviewNotes}</pre>
+            </>
+          )}
+          {!['done', 'cancelled'].includes(t.status) && (
+            <button className="ghost danger small" onClick={() => onCancel(t.id)}>
+              Отменить задачу
+            </button>
+          )}
+        </details>
+      ))}
+      <form
+        className="newtask"
+        onSubmit={(e) => {
+          e.preventDefault();
+          if (!title.trim()) return;
+          onCreate(title.trim(), desc.trim());
+          setTitle('');
+          setDesc('');
+        }}
+      >
+        <div className="small muted">Поставить задачу исполнителю напрямую</div>
+        <input placeholder="Заголовок" value={title} onChange={(e) => setTitle(e.target.value)} />
+        <textarea rows={2} placeholder="Описание и критерии готовности" value={desc} onChange={(e) => setDesc(e.target.value)} />
+        <button>Добавить</button>
+      </form>
+    </div>
+  );
+}
+
+function Runs({ runs }: { runs: Run[] }) {
+  if (!runs.length) return <div className="muted">Запусков ещё не было. Нужен подключённый runner.</div>;
+  return (
+    <div className="runs">
+      {runs.map((r, i) => (
+        <details key={r.id} className={`run ${r.status}`} open={i === 0 && r.status === 'running'}>
+          <summary>
+            <span className={`state ${r.status}`}>{r.status}</span>
+            <strong>{r.agent}</strong>
+            <span className="muted small">
+              {new Date(r.startedAt).toLocaleTimeString()} — {r.reason}
+            </span>
+          </summary>
+          <pre className="log">{r.log || '…'}</pre>
+        </details>
+      ))}
+    </div>
+  );
+}
