@@ -191,11 +191,6 @@ app.register(async (api) => {
   });
 
   // ---- agent settings (per project)
-  /** All agents of all projects — for the overview in the global settings page. */
-  api.get('/agents', async () =>
-    store.listProjects().flatMap((p) => store.listAgents(p.id).map((a) => ({ ...a, projectName: p.name }))),
-  );
-
   api.patch('/projects/:id/agents/:name', async (req) => {
     const p = req.params as any;
     const patch = z

@@ -88,8 +88,6 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
   const creating = view === 'new';
   const setCreating = (v: boolean) => setView(v ? 'new' : 'project');
   const [settingsData, setSettingsData] = useState<SettingsData | null>(null);
-  /** Agent editor to open after navigating from the settings page. */
-  const [openAgent, setOpenAgent] = useState<{ projectId: string; agent: string; at: number } | null>(null);
   const loadSettings = useCallback(() => api.get<SettingsData>('/api/settings').then(setSettingsData).catch((e) => setError(e.message)), [api]);
   const [error, setError] = useState('');
   const selectedRef = useRef(selected);
@@ -210,16 +208,7 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
           </div>
         )}
         {view === 'settings' ? (
-          <SettingsView
-            api={api}
-            data={settingsData}
-            reload={loadSettings}
-            onOpenAgent={(projectId, agent) => {
-              setOpenAgent({ projectId, agent, at: Date.now() });
-              setView('project');
-              setSelected(projectId);
-            }}
-          />
+          <SettingsView api={api} data={settingsData} reload={loadSettings} />
         ) : creating ? (
           <NewProject
             api={api}
@@ -237,7 +226,6 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
             act={act}
             onDelete={() => removeProject(state.project)}
             models={{ codex: settingsData?.runner.providers.codex?.models, claude: settingsData?.runner.providers.claude?.models }}
-            openAgent={openAgent && openAgent.projectId === state.project.id ? openAgent : null}
           />
         ) : (
           <div className="empty">Выберите проект слева или создайте новый.</div>
@@ -395,22 +383,14 @@ function ProjectView({
   act,
   onDelete,
   models,
-  openAgent,
 }: {
   api: Api;
   state: ProjectState;
   act: (fn: () => Promise<unknown>) => void;
   onDelete: () => void;
   models: Partial<Record<Provider, ModelOption[]>>;
-  openAgent: { agent: string; at: number } | null;
 }) {
   const [editing, setEditing] = useState<string | null>(null);
-  const editorRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (!openAgent) return;
-    setEditing(openAgent.agent);
-    setTimeout(() => editorRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' }), 50);
-  }, [openAgent?.at]);
   const editingAgent = state.agents.find((a) => a.name === editing) ?? null;
   const { project: p, agents, tasks, messages, approvals, runs, media } = state;
   const base = `/api/projects/${p.id}`;
@@ -500,7 +480,6 @@ function ProjectView({
           </div>
         ))}
       </div>
-      <div ref={editorRef} />
       {editingAgent && (
         <AgentSettings
           api={api}
