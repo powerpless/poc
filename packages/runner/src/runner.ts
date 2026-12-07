@@ -105,6 +105,10 @@ export class Runner {
 
   private async onEvent(e: HubEvent) {
     switch (e.type) {
+      case 'project.deleted':
+        this.projects.delete(e.projectId);
+        for (const [key, slot] of this.slots) if (key.startsWith(`${e.projectId}/`)) slot.pending.length = 0;
+        break;
       case 'project.updated':
         this.projects.set(e.projectId, e.project);
         break;

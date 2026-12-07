@@ -200,7 +200,9 @@ export class Store {
   }
 
   deleteProject(id: string) {
+    this.getProject(id);
     this.db.prepare('DELETE FROM projects WHERE id = ?').run(id);
+    this.emit({ type: 'project.deleted', projectId: id });
   }
 
   /** On (re)start wake whoever has something to do. */
@@ -308,6 +310,19 @@ export class Store {
       for (const t of targets) this.wake(projectId, t, `new message from ${from}`);
     }
     return message;
+  }
+
+  deleteMessage(projectId: string, id: number) {
+    const r = this.db.prepare('DELETE FROM messages WHERE project_id = ? AND id = ?').run(projectId, id);
+    if (!r.changes) throw new HubError('message not found', 404);
+    this.emit({ type: 'messages.deleted', projectId, ids: [id] });
+  }
+
+  /** Inbox cursors are message ids, which keep increasing, so they stay valid after a clear. */
+  clearMessages(projectId: string) {
+    this.getProject(projectId);
+    this.db.prepare('DELETE FROM messages WHERE project_id = ?').run(projectId);
+    this.emit({ type: 'messages.deleted', projectId, ids: null });
   }
 
   private unreadCount(agent: Agent): number {

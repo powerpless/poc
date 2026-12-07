@@ -176,6 +176,9 @@ export type HubEvent =
   | { type: 'agent.updated'; projectId: string; agent: Agent }
   | { type: 'task.updated'; projectId: string; task: Task }
   | { type: 'message.created'; projectId: string; message: Message }
+  /** ids = null means the whole chat was cleared. */
+  | { type: 'messages.deleted'; projectId: string; ids: number[] | null }
+  | { type: 'project.deleted'; projectId: string }
   | { type: 'approval.updated'; projectId: string; approval: Approval }
   | { type: 'run.updated'; projectId: string; run: Run }
   /** Runner instruction: start (or re-queue) an agent turn. */

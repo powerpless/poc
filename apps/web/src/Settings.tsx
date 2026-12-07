@@ -83,7 +83,9 @@ function ProviderCard({
   const [oauthToken, setOauthToken] = useState('');
   const [msg, setMsg] = useState('');
   const [busy, setBusy] = useState(false);
-  useEffect(() => setForm(settings), [settings]);
+  useEffect(() => {
+    setForm(settings);
+  }, [settings]);
 
   const dirty =
     apiKey !== '' ||

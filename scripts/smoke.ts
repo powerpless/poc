@@ -137,6 +137,27 @@ try {
   const r2 = await api('POST', '/api/runner/runs', { projectId: project.id, agent: 'gpt', reason: 'x' });
   st = await api('GET', `/api/projects/${project.id}`);
   assert(r2.run === null && st.project.status === 'paused', 'run cap pauses project');
+  // Deleting messages, clearing the chat, deleting the project.
+  st = await api('GET', `/api/projects/${project.id}`);
+  const firstMsg = st.messages[0];
+  await api('DELETE', `/api/projects/${project.id}/messages/${firstMsg.id}`);
+  st = await api('GET', `/api/projects/${project.id}`);
+  assert(!st.messages.some((m: any) => m.id === firstMsg.id), 'single message deleted');
+  await api('DELETE', `/api/projects/${project.id}/messages`);
+  st = await api('GET', `/api/projects/${project.id}`);
+  assert(st.messages.length === 0 && st.tasks.length > 0, 'chat cleared, tasks kept');
+  await api('POST', `/api/projects/${project.id}/messages`, { to: 'gpt', body: 'after clear' });
+  assert((await tool(gpt.token, 'read_inbox')).includes('after clear'), 'inbox works after clear');
+  await api('DELETE', `/api/projects/${project.id}`);
+  assert(!(await api('GET', '/api/projects')).some((p: any) => p.id === project.id), 'project deleted');
+  let gone = false;
+  try {
+    await tool(gpt.token, 'get_context');
+  } catch {
+    gone = true;
+  }
+  assert(gone, 'agent tokens of a deleted project stop working');
+
   ws.close();
   console.log('\nSMOKE OK');
 } catch (e) {

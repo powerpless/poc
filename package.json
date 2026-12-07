@@ -14,7 +14,8 @@
     "runner": "tsx --env-file-if-exists=.env packages/runner/src/cli.ts",
     "build": "npm run build -w @agent-hub/web",
     "smoke": "tsx scripts/smoke.ts",
-    "typecheck": "tsc -p apps/hub && tsc -p packages/runner"
+    "typecheck": "tsc -p apps/hub && tsc -p packages/runner",
+    "ui-check": "node scripts/ui-check.mjs"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

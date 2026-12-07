@@ -123,6 +123,11 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
         if (e.type === 'runner.status') setSettingsData((d) => (d ? { ...d, runner: e.status } : d));
         if (e.type === 'settings.updated') setSettingsData((d) => (d ? { ...d, settings: e.settings } : d));
         if (e.type === 'project.updated') loadProjects();
+        if (e.type === 'project.deleted') {
+          loadProjects();
+          if (e.projectId === selectedRef.current) setSelected(null);
+          return;
+        }
         if ('projectId' in e && e.projectId === selectedRef.current) {
           clearTimeout(t);
           t = setTimeout(loadState, 150);
@@ -137,6 +142,18 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
       },
     );
   }, [api, loadProjects, loadState, loadSettings]);
+
+  const removeProject = async (p: Project) => {
+    if (!confirm(`Удалить проект «${p.name}» вместе с перепиской и задачами? Репозиторий на диске не трогается.`)) return;
+    setError('');
+    try {
+      await api.del(`/api/projects/${p.id}`);
+      if (selectedRef.current === p.id) setSelected(null);
+      await loadProjects();
+    } catch (e) {
+      setError((e as Error).message);
+    }
+  };
 
   const act = async (fn: () => Promise<unknown>) => {
     setError('');
@@ -160,10 +177,15 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
         </button>
         <nav>
           {projects.map((p) => (
-            <button key={p.id} className={`proj ${p.id === selected ? 'active' : ''}`} onClick={() => (setView('project'), setSelected(p.id))}>
-              <span className={`badge ${p.status}`}>{p.status === 'running' ? '●' : '❚❚'}</span>
-              <span className="name">{p.name}</span>
-            </button>
+            <div key={p.id} className={`proj-row ${p.id === selected && view === 'project' ? 'active' : ''}`}>
+              <button className="proj" onClick={() => (setView('project'), setSelected(p.id))}>
+                <span className={`badge ${p.status}`}>{p.status === 'running' ? '●' : '❚❚'}</span>
+                <span className="name">{p.name}</span>
+              </button>
+              <button className="proj-del" title="Удалить проект" aria-label={`Удалить проект ${p.name}`} onClick={() => removeProject(p)}>
+                ×
+              </button>
+            </div>
           ))}
         </nav>
         <button className={`ghost nav-settings ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}>
@@ -193,7 +215,7 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
             onCancel={() => setCreating(false)}
           />
         ) : state ? (
-          <ProjectView api={api} state={state} act={act} onDeleted={() => (setSelected(null), loadProjects())} />
+          <ProjectView api={api} state={state} act={act} onDelete={() => removeProject(state.project)} />
         ) : (
           <div className="empty">Выберите проект слева или создайте новый.</div>
         )}
@@ -302,7 +324,7 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
 
 // ------------------------------------------------------------ project view
 
-function ProjectView({ api, state, act, onDeleted }: { api: Api; state: ProjectState; act: (fn: () => Promise<unknown>) => void; onDeleted: () => void }) {
+function ProjectView({ api, state, act, onDelete }: { api: Api; state: ProjectState; act: (fn: () => Promise<unknown>) => void; onDelete: () => void }) {
   const { project: p, agents, tasks, messages, approvals, runs } = state;
   const base = `/api/projects/${p.id}`;
   const pending = approvals.filter((a) => a.status === 'pending');
@@ -334,7 +356,7 @@ function ProjectView({ api, state, act, onDeleted }: { api: Api; state: ProjectS
           )}
           <button
             className="ghost danger"
-            onClick={() => confirm(`Удалить проект «${p.name}» из хаба? Репозиторий на диске не трогается.`) && act(() => api.del(base).then(onDeleted))}
+            onClick={onDelete}
           >
             Удалить
           </button>
@@ -380,7 +402,13 @@ function ProjectView({ api, state, act, onDeleted }: { api: Api; state: ProjectS
 
       <div className="split">
         <div className={`pane ${tab === 'chat' ? 'show' : ''}`}>
-          <Chat messages={messages} agents={agents.map((a) => a.name)} onSend={(to, body) => act(() => api.post(`${base}/messages`, { to, body }))} />
+          <Chat
+            messages={messages}
+            agents={agents.map((a) => a.name)}
+            onSend={(to, body) => act(() => api.post(`${base}/messages`, { to, body }))}
+            onDelete={(id) => act(() => api.del(`${base}/messages/${id}`))}
+            onClear={() => confirm('Очистить всю переписку проекта? Задачи и код останутся.') && act(() => api.del(`${base}/messages`))}
+          />
         </div>
         <div className={`pane ${tab === 'tasks' ? 'show' : ''}`}>
           <Tasks tasks={tasks} onCancel={(id) => act(() => api.post(`${base}/tasks/${id}/cancel`))} onCreate={(title, description) => act(() => api.post(`${base}/tasks`, { title, description }))} />
@@ -424,11 +452,26 @@ function ApprovalCard({ a, onResolve }: { a: Approval; onResolve: (d: 'approved'
   );
 }
 
-function Chat({ messages, agents, onSend }: { messages: ProjectState['messages']; agents: string[]; onSend: (to: string | null, body: string) => void }) {
+function Chat({
+  messages,
+  agents,
+  onSend,
+  onDelete,
+  onClear,
+}: {
+  messages: ProjectState['messages'];
+  agents: string[];
+  onSend: (to: string | null, body: string) => void;
+  onDelete: (id: number) => void;
+  onClear: () => void;
+}) {
   const [to, setTo] = useState<string>(agents[0] ?? '');
   const [body, setBody] = useState('');
   const end = useRef<HTMLDivElement>(null);
-  useEffect(() => end.current?.scrollIntoView({ block: 'end' }), [messages.length]);
+  // Braces matter: newer Chrome returns a Promise from scrollIntoView, and React would call it as a cleanup.
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: 'end' });
+  }, [messages.length]);
   const send = (e: React.FormEvent) => {
     e.preventDefault();
     if (!body.trim()) return;
@@ -437,12 +480,21 @@ function Chat({ messages, agents, onSend }: { messages: ProjectState['messages']
   };
   return (
     <div className="chat">
+      <div className="chat-head">
+        <span className="muted small">{messages.length} сообщ.</span>
+        <button className="ghost danger small" onClick={onClear} disabled={!messages.length}>
+          Очистить чат
+        </button>
+      </div>
       <div className="msgs">
         {messages.map((m) => (
           <div key={m.id} className={`msg from-${m.from === HUMAN ? 'human' : m.from === 'system' ? 'system' : 'agent'}`}>
             <div className="meta">
               <strong>{m.from}</strong> → {m.to ?? 'все'} · {new Date(m.createdAt).toLocaleTimeString()}
               {m.taskId && <span className="tag">{m.taskId}</span>}
+              <button className="msg-del" title="Удалить сообщение" aria-label="Удалить сообщение" onClick={() => onDelete(m.id)}>
+                ×
+              </button>
             </div>
             <div className="body">{m.body}</div>
           </div>

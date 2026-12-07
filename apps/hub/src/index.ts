@@ -29,6 +29,17 @@ const store = new Store(db);
 
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, bodyLimit: 5 * 1024 * 1024 });
 await app.register(websocket);
+// Accept an empty JSON body (e.g. DELETE/POST without payload from generic clients).
+app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
+  const text = String(body);
+  if (!text.trim()) return done(null, undefined);
+  try {
+    done(null, JSON.parse(text));
+  } catch (e) {
+    (e as any).statusCode = 400;
+    done(e as Error, undefined);
+  }
+});
 
 // ------------------------------------------------------------------ auth
 
@@ -135,6 +146,17 @@ app.register(async (api) => {
     return store.postMessage((req.params as any).id, HUMAN, to ?? null, body);
   });
 
+  api.delete('/projects/:id/messages', async (req) => {
+    store.clearMessages((req.params as any).id);
+    return { ok: true };
+  });
+
+  api.delete('/projects/:id/messages/:messageId', async (req) => {
+    const p = req.params as any;
+    store.deleteMessage(p.id, z.coerce.number().int().parse(p.messageId));
+    return { ok: true };
+  });
+
   api.post('/projects/:id/tasks', async (req) => {
     const b = z.object({ title: z.string().min(1), description: z.string().default(''), assignee: z.string().optional() }).parse(req.body);
     return store.createTask((req.params as any).id, HUMAN, b.title, b.description, b.assignee);
@@ -238,10 +260,20 @@ app.delete('/mcp', methodNotAllowed);
 // -------------------------------------------------------------- web UI
 
 if (existsSync(WEB_DIST)) {
-  await app.register(fastifyStatic, { root: WEB_DIST, wildcard: false });
+  // wildcard: true resolves files per request, so a rebuilt UI is served without restarting the hub.
+  await app.register(fastifyStatic, {
+    root: WEB_DIST,
+    wildcard: true,
+    setHeaders: (reply, path) => {
+      // Hashed assets never change; index.html must always be revalidated so it points at current assets.
+      reply.header('cache-control', /[\\/]assets[\\/]/.test(path) ? 'public, max-age=31536000, immutable' : 'no-cache');
+    },
+  });
   app.setNotFoundHandler((req, reply) => {
-    if (req.raw.url?.startsWith('/api') || req.raw.url?.startsWith('/mcp')) return reply.code(404).send({ error: 'not found' });
-    return reply.sendFile('index.html');
+    const url = req.raw.url ?? '';
+    // Missing API routes and missing assets are real 404s — never answer a script request with HTML.
+    if (/^\/(api|mcp|ws|assets)(\/|$)/.test(url) || /\.[a-z0-9]+(\?|$)/i.test(url)) return reply.code(404).send({ error: 'not found' });
+    return reply.header('cache-control', 'no-cache').sendFile('index.html');
   });
 } else {
   app.log.info(`web UI not built (${WEB_DIST}); run "npm run build" or use the Vite dev server`);
