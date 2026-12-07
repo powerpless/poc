@@ -46,6 +46,11 @@ export interface RunnerOptions {
   workspace: string;
   /** URL the CLIs use to reach the MCP endpoint (defaults to hubUrl). */
   mcpUrl?: string;
+  /**
+   * Tests only: run this command instead of the real codex/claude CLI. It gets the same prompt on stdin,
+   * the same cwd and agent token, plus AGENT_HUB_MCP_URL / AGENT_HUB_ROLE / AGENT_HUB_AGENT / AGENT_HUB_PROJECT_KIND.
+   */
+  agentCommand?: { command: string; args: string[] };
   /** Kill an agent turn after this long. */
   turnTimeoutMs?: number;
   log?: (msg: string) => void;
@@ -439,6 +444,20 @@ export class Runner {
       setAuthor(settings.git.authorName, settings.git.authorEmail);
       this.log(`▶ ${agentName}@${p.name}: ${reasons.join('; ')}`);
       await logChunk(`▶ ${inv.command} (${p.autonomy}, ${production ? 'production' : 'development'}) in ${cwd}${mediaSession ? ' · 🔊 ElevenLabs' : ''}`);
+      if (this.opts.agentCommand) {
+        // Mock agent (tests): same prompt, cwd and credentials, different program.
+        inv.command = this.opts.agentCommand.command;
+        inv.args = [...this.opts.agentCommand.args];
+        Object.assign(inv.env, {
+          AGENT_HUB_MCP_URL: (this.opts.mcpUrl ?? this.opts.hubUrl).replace(/\/$/, '') + '/mcp',
+          AGENT_HUB_ROLE: agent.role,
+          AGENT_HUB_AGENT: agent.name,
+          AGENT_HUB_PROJECT_KIND: p.kind,
+          AGENT_HUB_PROJECT_ID: p.id,
+          AGENT_HUB_REASONS: reasons.join(' | '),
+        });
+        inv.summarize = (line) => line.trim() || null;
+      }
       const code = await this.exec(inv, cwd, logChunk);
       if (code !== 0) status = 'error';
       // Production: git is optional, the runner never commits on the team's behalf.

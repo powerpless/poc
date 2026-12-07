@@ -255,3 +255,22 @@ button.fit { justify-self: start; }
 .vline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .vline .dl, .approval a { color: var(--accent); }
 .vline .dl { margin-left: auto; }
+
+/* review cycle */
+.pill.paused { background: var(--warn-bg); color: var(--warn-text); }
+.task.paused { border-color: var(--warn-text); }
+.review-state { margin-top: 4px; }
+.paused-box { background: var(--warn-bg); color: var(--warn-text); border-radius: 8px; padding: 8px 10px; display: grid; gap: 6px; }
+.paused-box textarea { background: var(--panel); color: var(--text); }
+.review-history { display: grid; gap: 6px; }
+.review { border-left: 3px solid var(--border); padding: 4px 0 4px 10px; display: grid; gap: 3px; }
+.review.approved { border-left-color: var(--ok); }
+.review.changes { border-left-color: var(--warn-text); }
+.review-head { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 10px; }
+.decision { font-size: 11px; font-weight: 600; padding: 1px 8px; border-radius: 99px; }
+.decision.approved { color: var(--ok); background: var(--system); }
+.decision.changes { color: var(--warn-text); background: var(--warn-bg); }
+.review ol, .review ul { margin: 0; padding-left: 20px; }
+.review a { color: var(--accent); }
+.limit { display: flex; flex-direction: row; align-items: center; gap: 6px; }
+.limit input { width: 64px; }

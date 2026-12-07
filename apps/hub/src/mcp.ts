@@ -23,11 +23,13 @@ const text = (value: unknown) => ({
 
 const fmtMsg = (m: Message) => `#${m.id} [${m.createdAt}] ${m.from} → ${m.to ?? 'all'}${m.taskId ? ` (task ${m.taskId})` : ''}:\n${m.body}`;
 const fmtTask = (t: Task) =>
-  `${t.id} [${t.status}] "${t.title}" → ${t.assignee ?? '-'} (by ${t.createdBy}, rejections: ${t.iterations})` +
+  `${t.id} [${t.status}] "${t.title}" → ${t.assignee ?? '-'} (by ${t.createdBy}, review iteration ${t.submissions}, fix cycles used: ${t.iterations})` +
+  (t.pausedReason ? `\n  PAUSED: ${t.pausedReason}` : '') +
   (t.description ? `\n  description: ${t.description}` : '') +
   (t.reviewNotes ? `\n  review notes: ${t.reviewNotes}` : '') +
   (t.summary ? `\n  executor summary: ${t.summary}` : '') +
-  (t.deliverables?.length ? `\n  deliverables: ${t.deliverables.join(', ')}` : '');
+  (t.deliverables?.length ? `\n  deliverables: ${t.deliverables.join(', ')}` : '') +
+  (t.artifactVersions?.length ? `\n  submitted versions: ${t.artifactVersions.map((r) => `${r.path ?? r.artifactId} = ${r.artifactId} v${r.version}`).join(', ')}` : '');
 
 /** Capabilities the MCP server needs from the hub process (files are only reachable through the runner). */
 export interface McpServices {
@@ -145,6 +147,20 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
   );
 
   server.registerTool(
+    'get_reviews',
+    {
+      description: 'Review history of a task: every decision with iteration, reviewer, assessment, score, comments, required changes and the exact artifact versions reviewed.',
+      inputSchema: { taskId: z.string() },
+    },
+    ({ taskId }) =>
+      guard(() => {
+        store.getTask(pid, taskId);
+        const list = store.listReviews(pid, taskId);
+        return list.length ? JSON.stringify(list, null, 2) : '(no reviews yet)';
+      }),
+  );
+
+  server.registerTool(
     'ask_human',
     {
       description: 'Ask the human operator a question that blocks progress. The answer arrives later in your inbox; end your turn after asking.',
@@ -180,19 +196,30 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
       'review_task',
       {
         description:
-          project.kind === 'production'
-            ? 'Approve or reject a task in "review". Inspect the delivered files (task deliverables) in the working directory first. Approve = the result is accepted (no merge). Reject with concrete, actionable notes.'
-            : 'Approve or reject a task in "review". Inspect the executor branch first (git diff base...branch). Reject with concrete, actionable notes.',
+          (project.kind === 'production'
+            ? 'Review a task in "review": inspect exactly the submitted artifact versions (get_artifact with the version numbers from the task) first. APPROVED accepts only those versions (no merge). '
+            : 'Review a task in "review": inspect the executor branch first (git diff base...branch). APPROVED merges it. ') +
+          'CHANGES_REQUESTED sends it back to the executor automatically (it is woken with your review) — list every required change concretely. ' +
+          'The backend records the review (iteration, reviewed versions) and moves the task; after the project limit of automatic fix cycles the task is paused for the human.',
         inputSchema: {
           taskId: z.string(),
-          decision: z.enum(['approve', 'reject']),
-          notes: z.string().min(1),
+          decision: z.enum(['APPROVED', 'CHANGES_REQUESTED', 'approve', 'reject']).describe('APPROVED or CHANGES_REQUESTED (approve/reject accepted for compatibility)'),
+          assessment: z.string().max(5000).optional().describe('Overall assessment of the result (required; "notes" is accepted as an alias)'),
+          notes: z.string().max(5000).optional(),
+          score: z.number().int().min(1).max(10).optional().describe('Overall quality score 1–10'),
+          comments: z
+            .array(z.object({ text: z.string().min(1).max(2000), artifactId: z.string().optional(), version: z.number().int().min(1).optional() }))
+            .max(50)
+            .optional()
+            .describe('Specific observations, optionally tied to an artifact version'),
+          required_changes: z.array(z.string().min(1).max(2000)).max(50).optional().describe('Mandatory fixes (required for CHANGES_REQUESTED)'),
         },
       },
-      ({ taskId, decision, notes }) =>
+      ({ taskId, decision, assessment, notes, score, comments, required_changes }) =>
         guard(() => {
-          const t = store.reviewTask(pid, agent.name, taskId, decision, notes);
-          return `Task ${t.id} is now ${t.status}.`;
+          const t = store.reviewTask(pid, agent.name, taskId, { decision, assessment, notes, score, comments, requiredChanges: required_changes });
+          const r = store.listReviews(pid, taskId).at(-1)!;
+          return `Review ${r.id} recorded (${r.decision}, iteration ${r.iteration}${r.artifactVersions.length ? `, versions ${r.artifactVersions.map((x) => `${x.artifactId} v${x.version}`).join(', ')}` : ''}). Task ${t.id} is now ${t.status}.`;
         }),
     );
 
@@ -223,6 +250,10 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
       },
       ({ taskId, summary, files }) =>
         guard(async () => {
+          // Check the state before touching any files: a duplicate/late submit must not create versions.
+          const cur = store.getTask(pid, taskId);
+          if (cur.assignee !== agent.name) throw new Error('only the assignee can submit this task');
+          if (!['todo', 'in_progress'].includes(cur.status)) throw new Error(`task is ${cur.status} — it cannot be submitted now (already submitted or decided)`);
           let refs: ArtifactRef[] = [];
           if (project.kind === 'production') {
             // Bind the review to exact, immutable versions: register each file (or add a version if it changed).
@@ -248,9 +279,11 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
       seen.add(path);
       const file = await services.ingest(pid, path);
       const existing = store.artifacts.findByPath(pid, file.path);
+      if (existing) store.assertArtifactEditable(pid, existing.id, taskId);
       const r = existing
         ? store.artifacts.addVersion(existing.id, { author: agent.name, taskId, note: `submitted for task ${taskId}` }, file)
         : store.artifacts.register(pid, { name: file.path.split('/').pop()!, type: guessArtifactType(file.path), author: agent.name, taskId }, file);
+      if (existing && !('unchanged' in r && r.unchanged)) store.onArtifactVersionCreated(pid, r.artifact.id, r.version.version);
       refs.push(store.artifacts.ref(r.artifact, r.version));
     }
     return refs;
@@ -352,8 +385,10 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
             const rel = path ? normalizeProjectRelPath(path) : a.path;
             if (!rel) throw new Error('path must be relative to the working directory, without ".."');
             if (taskId) store.getTask(pid, taskId);
+            store.assertArtifactEditable(pid, artifactId);
             const file = await services.ingest(pid, rel);
             const r = store.artifacts.addVersion(artifactId, { author: agent.name, taskId: taskId ?? null, note, name, description }, file);
+            if (!r.unchanged) store.onArtifactVersionCreated(pid, artifactId, r.version.version);
             return r.unchanged
               ? `Unchanged: ${file.path} is identical to ${artifactId} v${r.version.version} — no new version created.`
               : `Created ${artifactId} v${r.version.version}: ${file.path} (${kb(file.size)}, sha256 ${file.sha256}).`;

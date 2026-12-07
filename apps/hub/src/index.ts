@@ -138,7 +138,7 @@ app.register(async (api) => {
         baseBranch: branchSchema.default('main'),
         autonomy: z.enum(AUTONOMY_LEVELS as [string, ...string[]]).default('review'),
         maxRuns: z.number().int().positive().optional(),
-        maxIterations: z.number().int().positive().optional(),
+        maxIterations: z.number().int().min(0).max(20).optional(),
         architect: providerSchema.optional(),
         executor: providerSchema.optional(),
       })
@@ -160,7 +160,7 @@ app.register(async (api) => {
         autonomy: z.enum(AUTONOMY_LEVELS as [string, ...string[]]).optional(),
         status: z.enum(['running', 'paused']).optional(),
         maxRuns: z.number().int().positive().optional(),
-        maxIterations: z.number().int().positive().optional(),
+        maxIterations: z.number().int().min(0).max(20).optional(),
       })
       .parse(req.body);
     return store.updateProject((req.params as any).id, patch as any);
@@ -206,6 +206,17 @@ app.register(async (api) => {
   api.post('/projects/:id/tasks/:taskId/cancel', async (req) => {
     const p = req.params as any;
     return store.cancelTask(p.id, p.taskId);
+  });
+
+  // Human intervention in the review cycle.
+  const commentSchema = z.object({ comment: z.string().max(5000).default('') });
+  api.post('/projects/:id/tasks/:taskId/resume', async (req) => {
+    const p = req.params as any;
+    return store.resumeTask(p.id, p.taskId, commentSchema.parse(req.body ?? {}).comment);
+  });
+  api.post('/projects/:id/tasks/:taskId/accept', async (req) => {
+    const p = req.params as any;
+    return store.acceptAsIs(p.id, p.taskId, commentSchema.parse(req.body ?? {}).comment);
   });
 
   // ---- agent settings (per project)

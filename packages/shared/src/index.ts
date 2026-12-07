@@ -85,7 +85,37 @@ export interface AgentWithToken extends Agent {
   token: string;
 }
 
-export type TaskStatus = 'proposed' | 'todo' | 'in_progress' | 'review' | 'merge_pending' | 'done' | 'cancelled';
+/** paused: automatic fix cycles exhausted — waiting for a human decision (see Task.pausedReason). */
+export type TaskStatus = 'proposed' | 'todo' | 'in_progress' | 'review' | 'merge_pending' | 'paused' | 'done' | 'cancelled';
+
+export type ReviewDecision = 'APPROVED' | 'CHANGES_REQUESTED';
+
+export interface ReviewComment {
+  text: string;
+  artifactId?: string;
+  version?: number;
+}
+
+/** One review of one submission. Immutable once recorded. */
+export interface Review {
+  id: string;
+  projectId: string;
+  taskId: string;
+  /** Agent address of the reviewer, or "human". */
+  reviewer: string;
+  decision: ReviewDecision;
+  /** Overall assessment of the result. */
+  assessment: string;
+  /** Optional score 1–10. */
+  score: number | null;
+  comments: ReviewComment[];
+  requiredChanges: string[];
+  /** Submission number of the task this review is about (1 = first submission). */
+  iteration: number;
+  /** Exactly the artifact versions that were reviewed (production). */
+  artifactVersions: ArtifactRef[];
+  createdAt: string;
+}
 
 export interface Task {
   id: string;
@@ -100,6 +130,10 @@ export interface Task {
   summary: string;
   /** Files the executor reported as the result (paths relative to the project directory). */
   deliverables: string[];
+  /** How many times the task was submitted for review (the current review iteration). */
+  submissions: number;
+  /** Why the task is paused (status 'paused'). */
+  pausedReason: string;
   /** Production: the exact artifact versions submitted for review (set by submit_for_review). */
   artifactVersions: ArtifactRef[];
   createdAt: string;
@@ -128,7 +162,8 @@ export interface Approval {
   taskId: string | null;
   title: string;
   details: string;
-  status: 'pending' | 'approved' | 'rejected';
+  /** superseded: the artifact versions it referred to changed, so the decision no longer applies. */
+  status: 'pending' | 'approved' | 'rejected' | 'superseded';
   response: string;
   /** Artifact versions this decision is about (production acceptance). */
   artifactVersions: ArtifactRef[];
@@ -155,6 +190,7 @@ export interface ProjectState {
   runs: Run[];
   media: Media[];
   artifacts: Artifact[];
+  reviews: Review[];
 }
 
 // ---------------------------------------------------------------- providers

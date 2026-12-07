@@ -125,6 +125,23 @@ export function openDb(path: string): DatabaseSync {
     );
     CREATE INDEX IF NOT EXISTS artifact_versions_sha ON artifact_versions(project_id, sha256);
 
+    -- Structured reviews (one per review decision). Immutable once inserted.
+    CREATE TABLE IF NOT EXISTS reviews (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      task_id TEXT NOT NULL,
+      reviewer TEXT NOT NULL,
+      decision TEXT NOT NULL,
+      assessment TEXT NOT NULL DEFAULT '',
+      score INTEGER,
+      comments TEXT NOT NULL DEFAULT '[]',
+      required_changes TEXT NOT NULL DEFAULT '[]',
+      iteration INTEGER NOT NULL,
+      artifact_versions TEXT NOT NULL DEFAULT '[]',
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS reviews_task ON reviews(project_id, task_id);
+
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -167,4 +184,7 @@ function migrate(db: DatabaseSync) {
   // Artifact versions bound to a task submission / an acceptance decision (JSON array of ArtifactRef).
   add('tasks', 'artifact_versions', "TEXT NOT NULL DEFAULT '[]'");
   add('approvals', 'artifact_versions', "TEXT NOT NULL DEFAULT '[]'");
+  // Review cycle: submission counter (= review iteration) and why a task is paused.
+  add('tasks', 'submissions', 'INTEGER NOT NULL DEFAULT 0');
+  add('tasks', 'paused_reason', "TEXT NOT NULL DEFAULT ''");
 }

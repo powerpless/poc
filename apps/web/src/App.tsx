@@ -5,6 +5,7 @@ import {
   agentLabel,
   type Approval,
   type Artifact,
+  type Review,
   type Autonomy,
   type ModelOption,
   type ProjectKind,
@@ -20,6 +21,7 @@ import { Api, loadAuth, saveAuth, type Auth } from './api.ts';
 import { SettingsView, type SettingsData } from './Settings.tsx';
 import { AgentSettings } from './AgentSettings.tsx';
 import { ArtifactsPanel, TYPE_LABEL } from './Artifacts.tsx';
+import { ReviewHistory, reviewState } from './Reviews.tsx';
 
 const AUTONOMY_INFO: Record<Autonomy, string> = {
   manual: 'Каждую задачу и каждое слияние / приёмку результата одобряете вы',
@@ -34,6 +36,7 @@ const STATUS_LABEL: Record<TaskStatus, string> = {
   in_progress: 'В работе',
   review: 'На ревью',
   merge_pending: 'Ждёт слияния',
+  paused: 'Приостановлена',
   done: 'Готово',
   cancelled: 'Отменена',
 };
@@ -424,7 +427,7 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
           <input type="number" min={1} value={f.maxRuns} onChange={set('maxRuns')} />
         </label>
         <label>
-          Отказов на ревью до эскалации
+          Автоматических циклов исправлений
           <input type="number" min={1} value={f.maxIterations} onChange={set('maxIterations')} />
         </label>
       </div>
@@ -484,6 +487,19 @@ function ProjectView({
           </div>
         </div>
         <div className="controls">
+          <label className="limit" title="Сколько раз подряд архитектор может вернуть задачу на исправление, прежде чем она будет приостановлена до вашего решения">
+            <span className="small muted">Циклов исправлений</span>
+            <input
+              type="number"
+              min={0}
+              max={20}
+              value={p.maxIterations}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (Number.isInteger(v) && v >= 0 && v <= 20) act(() => api.patch(base, { maxIterations: v }));
+              }}
+            />
+          </label>
           <select value={p.autonomy} onChange={(e) => act(() => api.patch(base, { autonomy: e.target.value }))} title={AUTONOMY_INFO[p.autonomy]}>
             {AUTONOMY_LEVELS.map((a) => (
               <option key={a} value={a}>
@@ -604,7 +620,19 @@ function ProjectView({
           />
         </div>
         <div className={`pane ${tab === 'tasks' ? 'show' : ''}`}>
-          <Tasks tasks={tasks} production={production} artifacts={artifacts} onCancel={(id) => act(() => api.post(`${base}/tasks/${id}/cancel`))} onCreate={(title, description) => act(() => api.post(`${base}/tasks`, { title, description }))} />
+          <Tasks
+            tasks={tasks}
+            production={production}
+            artifacts={artifacts}
+            reviews={state.reviews ?? []}
+            labels={labels}
+            maxFixCycles={p.maxIterations}
+            artifactUrl={(id, v) => api.artifactUrl(id, v, true)}
+            onCancel={(id) => act(() => api.post(`${base}/tasks/${id}/cancel`))}
+            onCreate={(title, description) => act(() => api.post(`${base}/tasks`, { title, description }))}
+            onResume={(id, comment) => act(() => api.post(`${base}/tasks/${id}/resume`, { comment }))}
+            onAccept={(id, comment) => act(() => api.post(`${base}/tasks/${id}/accept`, { comment }))}
+          />
         </div>
         <div className={`pane ${tab === 'runs' ? 'show' : ''}`}>
           {production && (
@@ -766,31 +794,74 @@ function Tasks({
   tasks,
   production,
   artifacts,
+  reviews,
+  labels,
+  maxFixCycles,
+  artifactUrl,
   onCancel,
   onCreate,
+  onResume,
+  onAccept,
 }: {
   tasks: Task[];
   production: boolean;
   artifacts: Artifact[];
+  reviews: Review[];
+  labels: Record<string, string>;
+  maxFixCycles: number;
+  artifactUrl: (artifactId: string, version: number) => string;
   onCancel: (id: string) => void;
   onCreate: (t: string, d: string) => void;
+  onResume: (id: string, comment: string) => void;
+  onAccept: (id: string, comment: string) => void;
 }) {
   const [title, setTitle] = useState('');
   const [desc, setDesc] = useState('');
-  const order: TaskStatus[] = ['proposed', 'review', 'merge_pending', 'in_progress', 'todo', 'done', 'cancelled'];
+  const order: TaskStatus[] = ['paused', 'proposed', 'review', 'merge_pending', 'in_progress', 'todo', 'done', 'cancelled'];
+  const [comment, setComment] = useState<Record<string, string>>({});
   const sorted = [...tasks].sort((a, b) => order.indexOf(a.status) - order.indexOf(b.status));
   return (
     <div className="tasks">
       {sorted.length === 0 && <div className="muted">Задач пока нет — архитектор создаст их после запуска.</div>}
-      {sorted.map((t) => (
-        <details key={t.id} className={`task ${t.status}`}>
+      {sorted.map((t) => {
+        const tr = reviews.filter((r) => r.taskId === t.id);
+        return (
+        <details key={t.id} className={`task ${t.status}`} open={t.status === 'paused' || undefined}>
           <summary>
             <span className={`pill ${t.status}`}>{production && t.status === 'merge_pending' ? 'Ждёт приёмки' : STATUS_LABEL[t.status]}</span>
             <span className="title">{t.title}</span>
             <span className="muted small">
-              → {t.assignee} {t.iterations > 0 && `· отказов ${t.iterations}`}
+              → {labels[t.assignee ?? ''] ?? t.assignee}
+              {t.submissions > 0 && ` · итерация ${t.submissions}`}
+              {t.iterations > 0 && ` · запросов изменений ${t.iterations} (лимит циклов ${maxFixCycles})`}
             </span>
           </summary>
+          <div className="review-state small">
+            <span className="muted">Ревью:</span> {reviewState(t, tr, production)}
+          </div>
+          {t.status === 'paused' && (
+            <div className="paused-box">
+              <strong>Задача приостановлена</strong>
+              <div className="small">{t.pausedReason || 'Причина не указана.'}</div>
+              <textarea
+                rows={2}
+                placeholder="Комментарий для исполнителя (необязательно)"
+                value={comment[t.id] ?? ''}
+                onChange={(e) => setComment({ ...comment, [t.id]: e.target.value })}
+              />
+              <div className="actions left">
+                <button className="primary small" onClick={() => onResume(t.id, comment[t.id] ?? '')}>
+                  Ещё один цикл исправлений
+                </button>
+                <button className="small" onClick={() => confirm('Принять последнюю сданную версию как есть, несмотря на замечания?') && onAccept(t.id, comment[t.id] ?? '')}>
+                  Принять как есть
+                </button>
+                <button className="ghost danger small" onClick={() => onCancel(t.id)}>
+                  Отменить задачу
+                </button>
+              </div>
+            </div>
+          )}
           <div className="small muted">
             {t.id} · создал {t.createdBy}
           </div>
@@ -825,19 +896,24 @@ function Tasks({
               <pre className="details">{t.summary}</pre>
             </>
           )}
-          {t.reviewNotes && (
-            <>
-              <div className="small muted">Замечания ревью</div>
-              <pre className="details">{t.reviewNotes}</pre>
-            </>
+          {tr.length > 0 ? (
+            <ReviewHistory reviews={tr} labels={labels} artifactUrl={artifactUrl} />
+          ) : (
+            t.reviewNotes && (
+              <>
+                <div className="small muted">Замечания ревью</div>
+                <pre className="details">{t.reviewNotes}</pre>
+              </>
+            )
           )}
-          {!['done', 'cancelled'].includes(t.status) && (
+          {!['done', 'cancelled', 'paused'].includes(t.status) && (
             <button className="ghost danger small" onClick={() => onCancel(t.id)}>
               Отменить задачу
             </button>
           )}
         </details>
-      ))}
+        );
+      })}
       <form
         className="newtask"
         onSubmit={(e) => {

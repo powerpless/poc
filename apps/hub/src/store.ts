@@ -7,6 +7,9 @@ import {
   normalizeProjectRelPath,
   type ProjectKind,
   type ArtifactRef,
+  type Review,
+  type ReviewComment,
+  type ReviewDecision,
   type AgentSettingsPatch,
   DEFAULT_GIT_SETTINGS,
   DEFAULT_PROVIDER_SETTINGS,
@@ -41,6 +44,28 @@ type Row = Record<string, any>;
 const now = () => new Date().toISOString();
 const shortId = (p: string) => `${p}_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
 const LOG_CAP = 60_000;
+/** Input of review_task (MCP) — structured fields; `approve`/`reject`/`notes` kept for compatibility. */
+export interface ReviewInput {
+  decision: ReviewDecision | 'approve' | 'reject';
+  assessment?: string;
+  notes?: string;
+  score?: number | null;
+  comments?: ReviewComment[];
+  requiredChanges?: string[];
+}
+
+/** Human-readable review for task.reviewNotes and messages to the executor. */
+const fmtReviewNotes = (r: Review) =>
+  [
+    `${r.decision} (iteration ${r.iteration}${r.score != null ? `, score ${r.score}/10` : ''}) by ${r.reviewer}`,
+    `Assessment: ${r.assessment}`,
+    r.requiredChanges.length ? `Required changes:\n${r.requiredChanges.map((c, i) => `${i + 1}. ${c}`).join('\n')}` : '',
+    r.comments.length ? `Comments:\n${r.comments.map((c) => `- ${c.artifactId ? `[${c.artifactId}${c.version ? ` v${c.version}` : ''}] ` : ''}${c.text}`).join('\n')}` : '',
+    r.artifactVersions.length ? `Reviewed versions: ${r.artifactVersions.map((x) => `${x.path ?? x.artifactId} v${x.version}`).join(', ')}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+
 const parseRefs = (v: unknown): ArtifactRef[] => {
   try {
     const a = JSON.parse(String(v ?? '[]'));
@@ -115,6 +140,8 @@ const toTask = (r: Row): Task => ({
   reviewNotes: r.review_notes,
   summary: r.summary,
   deliverables: parseList(r.deliverables),
+  submissions: r.submissions ?? 0,
+  pausedReason: r.paused_reason ?? '',
   artifactVersions: parseRefs(r.artifact_versions),
   createdAt: r.created_at,
   updatedAt: r.updated_at,
@@ -140,6 +167,20 @@ const toMedia = (r: Row): Media => ({
   mime: r.mime,
   bytes: r.bytes,
   chars: r.chars,
+  createdAt: r.created_at,
+});
+const toReview = (r: Row): Review => ({
+  id: r.id,
+  projectId: r.project_id,
+  taskId: r.task_id,
+  reviewer: r.reviewer,
+  decision: r.decision,
+  assessment: r.assessment,
+  score: r.score ?? null,
+  comments: parseRefs(r.comments) as unknown as ReviewComment[],
+  requiredChanges: parseList(r.required_changes),
+  iteration: r.iteration,
+  artifactVersions: parseRefs(r.artifact_versions),
   createdAt: r.created_at,
 });
 const toApproval = (r: Row): Approval => ({
@@ -327,6 +368,7 @@ export class Store {
       runs: this.db.prepare('SELECT * FROM runs WHERE project_id = ? ORDER BY started_at DESC LIMIT 30').all(id).map(toRun),
       media: this.listMedia(id),
       artifacts: this.artifacts.list(id),
+      reviews: this.listReviews(id),
     };
   }
 
@@ -425,12 +467,18 @@ export class Store {
     return a;
   }
 
+  hasOpenTask(projectId: string, agent: string): boolean {
+    return this.listTasks(projectId).some((t) => t.assignee === agent && ['todo', 'in_progress'].includes(t.status));
+  }
+
   /** Ask runners to start a turn for an agent. No-op while the project is paused. */
   wake(projectId: string, agentName: string, reason: string) {
     const p = this.getProject(projectId);
     if (p.status !== 'running') return;
     if (agentName === HUMAN || agentName === SYSTEM) return;
     const agent = this.getAgent(projectId, agentName);
+    // Never start an executor without a concrete task (a direct message is the only exception: it may need an answer).
+    if (agent.role === 'executor' && !reason.startsWith('new message from') && !this.hasOpenTask(projectId, agentName)) return;
     if (agent.state === 'idle' || agent.state === 'error') this.setAgentState(projectId, agentName, 'queued');
     this.emit({ type: 'agent.wake', projectId, agent: agentName, reason });
   }
@@ -460,7 +508,13 @@ export class Store {
     const message = toMessage(r);
     this.emit({ type: 'message.created', projectId, message });
     if (wake && from !== SYSTEM) {
-      const targets = to ? [to] : this.listAgents(projectId).map((a) => a.name).filter((n) => n !== from);
+      // Broadcasts do not wake an executor that has no open task — nothing concrete to work on.
+      // Direct messages always wake the addressee (so it can answer).
+      const targets = to
+        ? [to]
+        : this.listAgents(projectId)
+            .filter((a) => a.name !== from && (a.role !== 'executor' || this.hasOpenTask(projectId, a.name)))
+            .map((a) => a.name);
       for (const t of targets) this.wake(projectId, t, `new message from ${from}`);
     }
     return message;
@@ -515,7 +569,7 @@ export class Store {
     return toTask(r);
   }
 
-  private patchTask(projectId: string, id: string, patch: Partial<Record<'status' | 'assignee' | 'iterations' | 'review_notes' | 'summary' | 'deliverables' | 'artifact_versions', any>>): Task {
+  private patchTask(projectId: string, id: string, patch: Partial<Record<'status' | 'assignee' | 'iterations' | 'review_notes' | 'summary' | 'deliverables' | 'artifact_versions' | 'submissions' | 'paused_reason', any>>): Task {
     for (const [k, v] of Object.entries(patch)) {
       this.db.prepare(`UPDATE tasks SET ${k} = ?, updated_at = ? WHERE project_id = ? AND id = ?`).run(v, now(), projectId, id);
     }
@@ -567,23 +621,103 @@ export class Store {
     if (p.kind === 'production' && !deliverables.length) {
       throw new HubError('production project: pass "files" — the files you created or changed, relative to the working directory');
     }
+    const submissions = t.submissions + 1;
     const task = this.patchTask(projectId, id, {
       status: 'review',
       summary,
       deliverables: JSON.stringify(deliverables),
       artifact_versions: JSON.stringify(versions),
+      submissions,
     });
-    const reviewer = t.createdBy !== HUMAN ? t.createdBy : this.architectOf(projectId).name;
-    const where = p.kind === 'production' ? `Files:\n${deliverables.map((d) => `- ${d}`).join('\n')}` : `Branch: ${agentBranch(agent)}${deliverables.length ? `\nFiles:\n${deliverables.map((d) => `- ${d}`).join('\n')}` : ''}`;
-    this.postMessage(projectId, agent, reviewer, `Task "${t.title}" (${id}) is ready for review.\n${where}\n\n${summary}`, id);
+    // The reviewer is always the architect: whoever created the task, the executor never reviews its own work.
+    const reviewer = this.architectOf(projectId).name;
+    const fmtRefs = versions.length ? `\nArtifact versions to review:\n${versions.map((r) => `- ${r.path}: ${r.artifactId} v${r.version}`).join('\n')}` : '';
+    const where =
+      p.kind === 'production'
+        ? `Files:\n${deliverables.map((d) => `- ${d}`).join('\n')}${fmtRefs}`
+        : `Branch: ${agentBranch(agent)}${deliverables.length ? `\nFiles:\n${deliverables.map((d) => `- ${d}`).join('\n')}` : ''}`;
+    this.postMessage(projectId, agent, reviewer, `Task "${t.title}" (${id}) is ready for review — iteration ${submissions}.\n${where}\n\n${summary}`, id);
     return task;
   }
 
-  reviewTask(projectId: string, reviewer: string, id: string, decision: 'approve' | 'reject', notes: string): Task {
+  listReviews(projectId: string, taskId?: string): Review[] {
+    const rows = taskId
+      ? this.db.prepare('SELECT * FROM reviews WHERE project_id = ? AND task_id = ? ORDER BY created_at ASC').all(projectId, taskId)
+      : this.db.prepare('SELECT * FROM reviews WHERE project_id = ? ORDER BY created_at ASC').all(projectId);
+    return rows.map(toReview);
+  }
+
+  private recordReview(t: Task, reviewer: string, r: ReviewInput, decision: ReviewDecision): Review {
+    const id = shortId('rv');
+    this.db
+      .prepare(
+        `INSERT INTO reviews (id, project_id, task_id, reviewer, decision, assessment, score, comments, required_changes, iteration, artifact_versions, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        id,
+        t.projectId,
+        t.id,
+        reviewer,
+        decision,
+        r.assessment ?? "",
+        r.score ?? null,
+        JSON.stringify(r.comments ?? []),
+        JSON.stringify(r.requiredChanges ?? []),
+        Math.max(1, t.submissions),
+        JSON.stringify(t.artifactVersions),
+        now(),
+      );
+    const review = toReview(this.db.prepare('SELECT * FROM reviews WHERE id = ?').get(id)!);
+    this.emit({ type: 'task.updated', projectId: t.projectId, task: this.getTask(t.projectId, t.id) });
+    return review;
+  }
+
+  /**
+   * Production: the submitted versions must still be the latest ones — an approval only ever covers the
+   * exact versions that were reviewed, never a newer one.
+   */
+  private staleRefs(t: Task): string[] {
+    const stale: string[] = [];
+    for (const ref of t.artifactVersions) {
+      let latest: number;
+      try {
+        latest = this.artifacts.get(ref.artifactId).latestVersion;
+      } catch {
+        stale.push(`${ref.path ?? ref.artifactId}: artifact no longer exists`);
+        continue;
+      }
+      if (latest !== ref.version) stale.push(`${ref.path ?? ref.artifactId}: submitted v${ref.version}, now v${latest}`);
+    }
+    return stale;
+  }
+
+  /**
+   * Record a review decision and drive the task to its next state. All transitions happen here (backend),
+   * never through plain messages: APPROVED → accept/merge (or the human acceptance approval),
+   * CHANGES_REQUESTED → back to the executor, or paused once the automatic fix-cycle limit is exhausted.
+   */
+  reviewTask(projectId: string, reviewer: string, id: string, input: ReviewInput): Task {
     const p = this.getProject(projectId);
     const t = this.getTask(projectId, id);
-    if (t.status !== 'review') throw new HubError(`task is ${t.status}, not in review`);
-    if (decision === 'approve') {
+    if (t.status !== 'review') throw new HubError(`task is ${t.status}, not in review (it may have been reviewed already)`, 409);
+    const rev = this.getAgent(projectId, reviewer);
+    if (rev.role !== 'architect' || reviewer === t.assignee) {
+      throw new HubError('only the architect can review, and nobody can approve their own work', 403);
+    }
+    const decision: ReviewDecision = input.decision === 'APPROVED' || input.decision === 'approve' ? 'APPROVED' : 'CHANGES_REQUESTED';
+    const assessment = (input.assessment ?? '').trim() || (input.notes ?? '').trim();
+    if (!assessment) throw new HubError('assessment is required: give an overall assessment of the result');
+    let requiredChanges = (input.requiredChanges ?? []).map((x) => x.trim()).filter(Boolean);
+    if (decision === 'CHANGES_REQUESTED' && !requiredChanges.length) requiredChanges = [assessment];
+    if (decision === 'APPROVED' && p.kind === 'production') {
+      const stale = this.staleRefs(t);
+      if (stale.length) throw new HubError(`cannot approve: the artifacts changed after submission (${stale.join('; ')}). An approval only covers the reviewed versions.`, 409);
+    }
+    const review = this.recordReview(t, reviewer, { ...input, assessment, requiredChanges }, decision);
+    const notes = fmtReviewNotes(review);
+
+    if (decision === 'APPROVED') {
       const task = this.patchTask(projectId, id, { status: 'merge_pending', review_notes: notes });
       const needsHuman = p.autonomy === 'manual' || p.autonomy === 'review';
       if (p.kind === 'production') {
@@ -609,22 +743,99 @@ export class Store {
       }
       return task;
     }
-    const iterations = t.iterations + 1;
-    if (iterations >= p.maxIterations) {
-      const task = this.patchTask(projectId, id, { status: 'todo', iterations, review_notes: notes });
+    // CHANGES_REQUESTED: `iterations` counts automatic fix cycles; maxIterations is the per-project limit.
+    const fixCycles = t.iterations + 1;
+    if (fixCycles > p.maxIterations) {
+      const reason = `Лимит автоматических исправлений исчерпан: ${p.maxIterations} из ${p.maxIterations}. Последнее ревью (итерация ${review.iteration}) снова запросило изменения — нужно ваше решение.`;
+      const task = this.patchTask(projectId, id, { status: 'paused', iterations: fixCycles, review_notes: notes, paused_reason: reason });
       this.createApproval(
         projectId,
         'escalation',
         SYSTEM,
         id,
-        `Task "${t.title}" rejected ${iterations}x — continue?`,
-        `Latest review notes from ${reviewer}:\n${notes}\n\nApprove = give the executor another round, reject = cancel the task.`,
+        `Task "${t.title}": changes requested ${fixCycles}x — continue?`,
+        `${reason}\n\nLatest review from ${reviewer}:\n${notes}\n\nApprove = one more round for the executor (the counter is reset), reject = cancel the task. You can also accept the current result as is from the task card.`,
+        t.artifactVersions,
       );
+      this.postMessage(projectId, SYSTEM, HUMAN, `⏸ Задача «${t.title}» приостановлена: ${reason}`, id, false);
       return task;
     }
-    const task = this.patchTask(projectId, id, { status: 'todo', iterations, review_notes: notes });
-    this.postMessage(projectId, reviewer, t.assignee, `Changes requested on "${t.title}" (${id}):\n${notes}`, id);
+    const task = this.patchTask(projectId, id, { status: 'todo', iterations: fixCycles, review_notes: notes });
+    this.postMessage(projectId, reviewer, t.assignee, `Changes requested on "${t.title}" (${id}) — review iteration ${review.iteration}, fix cycle ${fixCycles}/${p.maxIterations}:\n${notes}`, id);
     return task;
+  }
+
+  /** Human: give a paused task another automatic round (resets the fix-cycle counter). */
+  resumeTask(projectId: string, id: string, comment = ''): Task {
+    const t = this.getTask(projectId, id);
+    if (t.status !== 'paused') throw new HubError(`task is ${t.status}, not paused`, 409);
+    this.closePendingApprovals(projectId, id, 'escalation', 'approved', comment || 'resumed from the task card');
+    const task = this.patchTask(projectId, id, { status: 'todo', iterations: 0, paused_reason: '' });
+    this.postMessage(projectId, HUMAN, t.assignee, `Another round on "${t.title}". Review notes:\n${t.reviewNotes}${comment ? `\n\nFrom me: ${comment}` : ''}`, id);
+    return task;
+  }
+
+  /**
+   * Human: accept the last submitted result as is (paused, in review, or awaiting acceptance).
+   * Recorded as a review by "human" bound to the submitted versions.
+   */
+  acceptAsIs(projectId: string, id: string, comment = ''): Task {
+    const p = this.getProject(projectId);
+    const t = this.getTask(projectId, id);
+    if (!['paused', 'review', 'merge_pending'].includes(t.status)) throw new HubError(`task is ${t.status} — nothing submitted to accept`, 409);
+    if (!t.submissions) throw new HubError('the task was never submitted', 409);
+    if (p.kind === 'production') {
+      const stale = this.staleRefs(t);
+      if (stale.length) throw new HubError(`the artifacts changed after submission (${stale.join('; ')}) — the executor must resubmit`, 409);
+    }
+    this.recordReview(t, HUMAN, { decision: 'APPROVED', assessment: comment || 'Accepted by the human operator as is.' }, 'APPROVED');
+    this.closePendingApprovals(projectId, id, null, 'approved', comment || 'accepted as is from the task card');
+    this.patchTask(projectId, id, { paused_reason: '' });
+    if (p.kind === 'production') return this.acceptTask(projectId, id, true);
+    const task = this.patchTask(projectId, id, { status: 'merge_pending' });
+    this.requestMerge(projectId, task);
+    return task;
+  }
+
+  /** Resolve pending approvals of a task without running their side effects (the caller already acted). */
+  private closePendingApprovals(projectId: string, taskId: string, kind: ApprovalKind | null, status: Approval['status'], response: string) {
+    const rows = this.db
+      .prepare(`SELECT id FROM approvals WHERE project_id = ? AND task_id = ? AND status = 'pending'${kind ? ' AND kind = ?' : ''}`)
+      .all(...(kind ? [projectId, taskId, kind] : [projectId, taskId])) as { id: string }[];
+    for (const r of rows) {
+      this.db.prepare('UPDATE approvals SET status = ?, response = ? WHERE id = ?').run(status, response, r.id);
+      this.emit({ type: 'approval.updated', projectId, approval: this.getApproval(r.id) });
+    }
+  }
+
+  /**
+   * Production: may the executor change this artifact right now? Not while a task that submitted it is
+   * under review — the reviewer must see exactly what was submitted.
+   */
+  assertArtifactEditable(projectId: string, artifactId: string, exceptTaskId?: string) {
+    for (const t of this.listTasks(projectId)) {
+      if (t.id === exceptTaskId || t.status !== 'review') continue;
+      if (t.artifactVersions.some((r) => r.artifactId === artifactId)) {
+        throw new HubError(`artifact ${artifactId} is under review in task "${t.title}" (${t.id}) — wait for the review decision before changing it`, 409);
+      }
+    }
+  }
+
+  /**
+   * Production: a new artifact version was created. A pending human acceptance that referred to an older
+   * version no longer applies: it is superseded and the task goes back to the executor for resubmission.
+   */
+  onArtifactVersionCreated(projectId: string, artifactId: string, version: number) {
+    for (const t of this.listTasks(projectId)) {
+      if (t.status !== 'merge_pending') continue;
+      const ref = t.artifactVersions.find((r) => r.artifactId === artifactId && r.version < version);
+      if (!ref) continue;
+      this.closePendingApprovals(projectId, t.id, 'merge', 'superseded', `${ref.path ?? artifactId}: v${ref.version} → v${version}`);
+      const note = `The approval covered ${ref.path ?? artifactId} v${ref.version}, but v${version} was created afterwards — the new version must be submitted and reviewed again.`;
+      this.patchTask(projectId, t.id, { status: 'in_progress', review_notes: note });
+      this.postMessage(projectId, SYSTEM, HUMAN, `Согласование задачи «${t.title}» отменено: после ревью создана новая версия (${ref.path ?? artifactId} v${version}). Нужна повторная сдача и проверка.`, t.id, false);
+      this.postMessage(projectId, SYSTEM, t.assignee, note, t.id, false);
+    }
   }
 
   /**
@@ -659,7 +870,8 @@ export class Store {
   }
 
   cancelTask(projectId: string, id: string): Task {
-    return this.patchTask(projectId, id, { status: 'cancelled' });
+    this.closePendingApprovals(projectId, id, null, 'rejected', 'task cancelled');
+    return this.patchTask(projectId, id, { status: 'cancelled', paused_reason: '' });
   }
 
   // --------------------------------------------------------------- approvals
@@ -693,7 +905,18 @@ export class Store {
 
   resolveApproval(id: string, decision: 'approved' | 'rejected', response = ''): Approval {
     const a = this.getApproval(id);
-    if (a.status !== 'pending') throw new HubError('approval already resolved');
+    if (a.status !== 'pending') throw new HubError(`approval already ${a.status}`, 409);
+    // Production acceptance covers only the reviewed versions: if they changed since, the approval is void.
+    if (a.kind === 'merge' && decision === 'approved' && a.taskId && this.getProject(a.projectId).kind === 'production') {
+      const t = this.getTask(a.projectId, a.taskId);
+      const stale = this.staleRefs(t);
+      if (stale.length) {
+        this.db.prepare("UPDATE approvals SET status = 'superseded', response = ? WHERE id = ?").run(stale.join('; '), id);
+        this.emit({ type: 'approval.updated', projectId: a.projectId, approval: this.getApproval(id) });
+        this.patchTask(a.projectId, t.id, { status: 'in_progress' });
+        throw new HubError(`approval superseded: the artifacts changed after review (${stale.join('; ')}) — the task must be resubmitted`, 409);
+      }
+    }
     this.db.prepare('UPDATE approvals SET status = ?, response = ? WHERE id = ?').run(decision, response, id);
     const approval = this.getApproval(id);
     this.emit({ type: 'approval.updated', projectId: a.projectId, approval });
@@ -726,10 +949,10 @@ export class Store {
       case 'escalation':
         if (!task) break;
         if (ok) {
-          this.patchTask(pid, task.id, { iterations: 0 });
-          this.postMessage(pid, HUMAN, task.assignee, `Another round on "${task.title}". Review notes:\n${task.reviewNotes}${response ? `\n\nFrom me: ${response}` : ''}`, task.id);
+          if (task.status === 'paused') this.resumeTask(pid, task.id, response);
+          else this.patchTask(pid, task.id, { iterations: 0 });
         } else {
-          this.patchTask(pid, task.id, { status: 'cancelled' });
+          this.patchTask(pid, task.id, { status: 'cancelled', paused_reason: '' });
           this.postMessage(pid, HUMAN, this.architectOf(pid).name, `Cancelled "${task.title}" after repeated rejections.${response ? `\n${response}` : ''}`, task.id);
         }
         break;

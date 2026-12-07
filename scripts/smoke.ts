@@ -64,7 +64,7 @@ try {
   };
   await new Promise((r) => (ws.onopen = r));
 
-  const { project } = await api('POST', '/api/projects', { name: 'smoke', goal: 'test', autonomy: 'auto', maxIterations: 2 });
+  const { project } = await api('POST', '/api/projects', { name: 'smoke', goal: 'test', autonomy: 'auto', maxIterations: 1 });
   const agents = await api('GET', `/api/runner/projects/${project.id}/agents`);
   const gpt = agents.find((a: any) => a.role === 'architect');
   const claude = agents.find((a: any) => a.role === 'executor');
@@ -105,7 +105,7 @@ try {
   await tool(claude.token, 'submit_for_review', { taskId: t.id, summary: 'with test' });
   await tool(gpt.token, 'review_task', { taskId: t.id, decision: 'reject', notes: 'still bad' });
   let st = await api('GET', `/api/projects/${project.id}`);
-  assert(st.approvals.some((a: any) => a.kind === 'escalation' && a.status === 'pending'), 'escalation after maxIterations');
+  assert(st.approvals.some((a: any) => a.kind === 'escalation' && a.status === 'pending') && st.tasks[0].status === 'paused' && st.tasks[0].pausedReason, 'paused with escalation once the fix-cycle limit (1) is exhausted');
 
   const esc = st.approvals.find((a: any) => a.kind === 'escalation');
   await api('POST', `/api/approvals/${esc.id}`, { decision: 'approved', response: 'try once more' });

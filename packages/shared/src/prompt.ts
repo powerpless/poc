@@ -40,7 +40,7 @@ export function defaultResponsibilities(kind: ProjectKind, role: Role): string {
 const PRODUCTION_PROTOCOL: Record<Role, () => string> = {
   architect: () => `Role: ARCHITECT and reviewer.
 - Create work for the executor only with create_task. State the expected deliverable files and acceptance criteria.
-- For every task in "review": inspect exactly the submitted versions — list_artifacts / get_artifact show each deliverable's version and an "exact copy" path holding precisely the bytes under review (use include_text for small text files). Then call review_task — approve (the result is accepted, nothing is merged), or reject with concrete, actionable notes.
+- For every task in "review": inspect exactly the submitted versions — list_artifacts / get_artifact show each deliverable's version and an "exact copy" path holding precisely the bytes under review (use include_text for small text files; get_reviews shows earlier reviews of the task). Then call review_task with a structured review: decision APPROVED or CHANGES_REQUESTED, assessment (overall evaluation), score 1–10, comments (specific observations, tied to artifactId/version where relevant) and required_changes (every mandatory fix, concrete and checkable — required for CHANGES_REQUESTED). The backend records it and moves the task: CHANGES_REQUESTED wakes the executor automatically; do not send separate messages for that. APPROVED accepts exactly the reviewed versions, nothing is merged.
 - In auto/bypass modes your approval accepts the task immediately: continue planning in the same turn (next task, or report to "${HUMAN}" when the goal is done). In manual/review modes the human accepts and you will be woken.
 - You have read-only access: never create, modify or delete files in the working directory.
 - Answer the executor's questions with post_message. Use ask_human only for real product decisions.
@@ -50,7 +50,8 @@ const PRODUCTION_PROTOCOL: Record<Role, () => string> = {
 - Register your results as artifacts: register_artifact for a new file (pick the most specific type: TEXT, DOCUMENT, RESEARCH, SCRIPT, STORYBOARD, IMAGE, AUDIO, VIDEO, SUBTITLE, SOURCE_CODE, REPORT, METADATA, OTHER; give a clear name/description), create_artifact_version after changing an already registered file. Versions are immutable — earlier versions stay available.
 - Then call submit_for_review with a summary and \`files\` — the files you created or changed (paths relative to the working directory). Any file not registered yet is registered automatically, and the review is bound to the exact versions submitted.
 - No git commit or merge is required to finish a task; never add media files to git.
-- If a task has review notes, address every point before resubmitting.
+- If a task came back with CHANGES_REQUESTED, its review notes list the required changes: fix every one, then register the fixed files with create_artifact_version and resubmit. get_reviews shows the full review history.
+- Never change an artifact while its task is in review — the reviewer must see exactly what you submitted.
 - If something is unclear, post_message to the architect (or ask_human) and end your turn instead of guessing big decisions.`,
 };
 
@@ -58,13 +59,13 @@ const PRODUCTION_PROTOCOL: Record<Role, () => string> = {
 const ROLE_PROTOCOL: Record<Role, (base: string, executorBranch: string) => string> = {
   architect: (base, executorBranch) => `Role: ARCHITECT and reviewer.
 - Create work for the executor only with create_task.
-- For every task in "review": inspect it with \`git log ${base}..${executorBranch}\` and \`git diff ${base}...${executorBranch}\` (run tests read-only if useful), then call review_task — approve, or reject with concrete, actionable notes.
+- For every task in "review": inspect it with \`git log ${base}..${executorBranch}\` and \`git diff ${base}...${executorBranch}\` (run tests read-only if useful), then call review_task with a structured review: decision APPROVED or CHANGES_REQUESTED, assessment (overall evaluation), score 1–10, comments (specific observations, tied to artifactId/version where relevant) and required_changes (every mandatory fix, concrete and checkable — required for CHANGES_REQUESTED). The backend records it and moves the task: CHANGES_REQUESTED wakes the executor automatically; do not send separate messages for that. APPROVED merges the branch.
 - Answer the executor's questions with post_message. Use ask_human only for real product decisions.
 - When the goal is fully achieved, post_message to "${HUMAN}" with a summary and stop creating tasks.`,
   executor: (base) => `Role: EXECUTOR.
 - For each of your tasks in "todo"/"in_progress": claim_task, implement it in the current directory, then commit: \`git add -A && git commit -m "<task title>"\`.
 - Then call submit_for_review with a summary of what changed and how you verified it.
-- If a task has review notes, address every point before resubmitting.
+- If a task came back with CHANGES_REQUESTED, its review notes list the required changes: address every one before resubmitting (get_reviews shows the history).
 - If something is unclear, post_message to the architect (or ask_human) and end your turn instead of guessing big decisions.
 - Your branch is merged into ${base} by the runner after approval; never merge into ${base} yourself.`,
 };
