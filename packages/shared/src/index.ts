@@ -102,8 +102,76 @@ export interface ProjectState {
   runs: Run[];
 }
 
+// ---------------------------------------------------------------- providers
+
+/**
+ * How the runner authenticates a provider CLI:
+ * - cli:          use whatever the CLI is already configured with on that machine (login, config.toml, env vars)
+ * - subscription: ChatGPT / Claude subscription login (provider API-key env vars are stripped)
+ * - api_key:      API key, optionally against a custom base URL (proxy / gateway)
+ */
+export type AuthMode = 'cli' | 'subscription' | 'api_key';
+
+export interface ProviderSettings {
+  enabled: boolean;
+  authMode: AuthMode;
+  /** api_key mode. Never sent to the UI — only `hasApiKey`. */
+  apiKey?: string;
+  hasApiKey?: boolean;
+  baseUrl: string;
+  /** Claude only: long-lived subscription token from `claude setup-token` (for headless/remote runners). */
+  oauthToken?: string;
+  hasOauthToken?: boolean;
+  /** Default model for agents without an explicit model. Empty = CLI default. */
+  model: string;
+  /** Codex: low|medium|high|xhigh, Claude: low|medium|high|xhigh|max. Empty = CLI default. */
+  effort: string;
+  /** Codex only: config profile name ($CODEX_HOME/<name>.config.toml). */
+  profile: string;
+}
+
+export interface Settings {
+  providers: Record<Provider, ProviderSettings>;
+}
+
+export const DEFAULT_PROVIDER_SETTINGS: ProviderSettings = {
+  enabled: true,
+  authMode: 'cli',
+  baseUrl: '',
+  model: '',
+  effort: '',
+  profile: '',
+};
+
+export interface ProviderStatus {
+  provider: Provider;
+  installed: boolean;
+  version: string;
+  /** Human-readable auth state as reported by the CLI. */
+  auth: string;
+  loggedIn: boolean | null;
+  /** Result of the last "test connection" run. */
+  test?: { ok: boolean; at: string; ms: number; output: string };
+  /** Output of an in-flight / last login, logout or test command. */
+  activity?: { action: string; running: boolean; output: string; at: string };
+}
+
+export interface RunnerStatus {
+  online: boolean;
+  host: string;
+  platform: string;
+  lastSeen: string;
+  providers: Partial<Record<Provider, ProviderStatus>>;
+}
+
+export type ProviderAction = 'check' | 'test' | 'login' | 'logout';
+
 /** Events pushed over the /ws socket. */
 export type HubEvent =
+  | { type: 'settings.updated'; settings: Settings }
+  | { type: 'runner.status'; status: RunnerStatus }
+  /** Runner instruction: run a provider management action. */
+  | { type: 'runner.command'; provider: Provider; action: ProviderAction }
   | { type: 'project.updated'; projectId: string; project: Project }
   | { type: 'agent.updated'; projectId: string; agent: Agent }
   | { type: 'task.updated'; projectId: string; task: Task }

@@ -1,8 +1,14 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  DEFAULT_PROVIDER_SETTINGS,
   HUMAN,
   SYSTEM,
+  type ProviderAction,
+  type ProviderSettings,
+  type ProviderStatus,
+  type RunnerStatus,
+  type Settings,
   agentBranch,
   type Agent,
   type AgentWithToken,
@@ -24,6 +30,7 @@ type Row = Record<string, any>;
 const now = () => new Date().toISOString();
 const shortId = (p: string) => `${p}_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
 const LOG_CAP = 60_000;
+const PROVIDERS: Provider[] = ['codex', 'claude'];
 
 export class HubError extends Error {
   constructor(message: string, public status = 400) {
@@ -509,6 +516,70 @@ export class Store {
         break;
     }
     return approval;
+  }
+
+  // ---------------------------------------------------------------- settings
+
+  /** Full settings including secrets — for runners only. */
+  getSettingsRaw(): Settings {
+    const providers = {} as Settings['providers'];
+    for (const p of PROVIDERS) {
+      const r = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(`provider.${p}`);
+      providers[p] = { ...DEFAULT_PROVIDER_SETTINGS, ...(r ? JSON.parse(String(r.value)) : {}) };
+    }
+    return { providers };
+  }
+
+  /** Settings safe to show in the UI: secrets replaced by has* flags. */
+  getSettings(): Settings {
+    const raw = this.getSettingsRaw();
+    const providers = {} as Settings['providers'];
+    for (const p of PROVIDERS) {
+      const { apiKey, oauthToken, ...rest } = raw.providers[p];
+      providers[p] = { ...rest, hasApiKey: !!apiKey, hasOauthToken: !!oauthToken };
+    }
+    return { providers };
+  }
+
+  /** Secrets: undefined = keep, '' = clear, value = replace. */
+  updateProviderSettings(provider: Provider, patch: Partial<ProviderSettings>): Settings {
+    const current = this.getSettingsRaw().providers[provider];
+    const next: ProviderSettings = { ...current };
+    for (const k of ['enabled', 'authMode', 'baseUrl', 'model', 'effort', 'profile'] as const) {
+      if (patch[k] !== undefined) (next as any)[k] = patch[k];
+    }
+    for (const k of ['apiKey', 'oauthToken'] as const) {
+      if (patch[k] === '') delete next[k];
+      else if (patch[k] !== undefined) next[k] = patch[k];
+    }
+    delete next.hasApiKey;
+    delete next.hasOauthToken;
+    this.db
+      .prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(`provider.${provider}`, JSON.stringify(next));
+    const settings = this.getSettings();
+    this.emit({ type: 'settings.updated', settings });
+    return settings;
+  }
+
+  // ------------------------------------------------------------ runner status
+
+  private runnerStatus: RunnerStatus = { online: false, host: '', platform: '', lastSeen: '', providers: {} };
+
+  getRunnerStatus(): RunnerStatus {
+    return this.runnerStatus;
+  }
+
+  setRunnerStatus(patch: Partial<RunnerStatus>) {
+    const providers = { ...this.runnerStatus.providers };
+    for (const [k, v] of Object.entries(patch.providers ?? {})) providers[k as Provider] = { ...providers[k as Provider], ...v } as ProviderStatus;
+    this.runnerStatus = { ...this.runnerStatus, ...patch, providers, lastSeen: now() };
+    this.emit({ type: 'runner.status', status: this.runnerStatus });
+  }
+
+  runnerCommand(provider: Provider, action: ProviderAction) {
+    if (!this.runnerStatus.online) throw new HubError('runner не подключён', 409);
+    this.emit({ type: 'runner.command', provider, action });
   }
 
   // -------------------------------------------------------------------- runs

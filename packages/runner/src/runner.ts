@@ -1,7 +1,9 @@
 import { spawn } from 'node:child_process';
+import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { agentBranch, type AgentWithToken, type HubEvent, type Project, type Run } from '@agent-hub/shared';
+import { agentBranch, type AgentWithToken, type HubEvent, type Project, type Provider, type ProviderAction, type ProviderStatus, type Run, type Settings } from '@agent-hub/shared';
+import { buildEnv, checkStatus, login, logout, testConnection, type Streamed } from './providers.ts';
 import { buildInvocation } from './agents.ts';
 import { autoCommit, checkRepo, ensureWorktree, initRepo, mergeIntoBase, syncWithBase } from './git.ts';
 
@@ -59,12 +61,13 @@ export class Runner {
 
   private connect() {
     if (this.stopped) return;
-    const url = this.opts.hubUrl.replace(/^http/, 'ws').replace(/\/$/, '') + `/ws?token=${encodeURIComponent(this.opts.token)}`;
+    const url = this.opts.hubUrl.replace(/^http/, 'ws').replace(/\/$/, '') + `/ws?role=runner&token=${encodeURIComponent(this.opts.token)}`;
     const ws = new WebSocket(url);
     this.ws = ws;
     ws.onopen = () => {
       this.log(`connected to ${this.opts.hubUrl}`);
       this.resume().catch((e) => this.log(`resume failed: ${e.message}`));
+      this.reportStatus().catch((e) => this.log(`status failed: ${e.message}`));
     };
     ws.onmessage = (ev) => {
       let e: HubEvent;
@@ -107,6 +110,12 @@ export class Runner {
         break;
       case 'agent.wake':
         this.enqueue(e.projectId, e.agent, e.reason);
+        break;
+      case 'runner.command':
+        void this.providerCommand(e.provider, e.action);
+        break;
+      case 'settings.updated':
+        void this.reportStatus().catch(() => {});
         break;
       case 'task.merge':
         this.mergeQueue = this.mergeQueue.then(() => this.merge(e.projectId, e.taskId, e.branch)).catch((err) => this.log(`merge: ${err.message}`));
@@ -174,6 +183,8 @@ export class Runner {
     const team: AgentWithToken[] = await this.api('GET', `/api/runner/projects/${projectId}/agents`);
     const agent = team.find((a) => a.name === agentName);
     if (!agent) return;
+    const settings = await this.settings();
+    const providerSettings = settings.providers[agent.provider];
 
     const { run } = await this.api<{ run: Run | null }>('POST', '/api/runner/runs', { projectId, agent: agentName, reason: reasons.join('; ') });
     if (!run) return; // paused or budget exhausted
@@ -181,6 +192,7 @@ export class Runner {
     const logChunk = (s: string) => this.api('POST', `/api/runner/runs/${run.id}/log`, { chunk: s + '\n' }).catch(() => {});
     let status: 'ok' | 'error' = 'ok';
     try {
+      if (!providerSettings.enabled) throw new Error(`Провайдер ${agent.provider} отключён в настройках`);
       const repo = await this.repoFor(p);
       const cwd = this.worktreePath(p, agentName);
       await ensureWorktree(repo, cwd, agentBranch(agentName), p.baseBranch);
@@ -197,6 +209,7 @@ export class Runner {
         mcpUrl: (this.opts.mcpUrl ?? this.opts.hubUrl).replace(/\/$/, '') + '/mcp',
         reasons,
         notes,
+        settings: providerSettings,
       });
       this.log(`▶ ${agentName}@${p.name}: ${reasons.join('; ')}`);
       await logChunk(`▶ ${inv.command} (${p.autonomy}) in ${cwd}`);
@@ -219,7 +232,7 @@ export class Runner {
     return new Promise((resolveExit) => {
       const child = spawn(inv.command, inv.args, {
         cwd,
-        env: { ...process.env, ...inv.env },
+        env: buildEnv(inv),
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });
@@ -255,6 +268,62 @@ export class Runner {
       });
       child.stdin.end(inv.stdin);
     });
+  }
+
+  // ------------------------------------------------------------- providers
+
+  private settings(): Promise<Settings> {
+    return this.api('GET', '/api/runner/settings');
+  }
+
+  private postStatus(providers: Partial<Record<Provider, Partial<ProviderStatus>>> = {}) {
+    return this.api('POST', '/api/runner/status', { host: hostname(), platform: process.platform, providers }).catch(() => {});
+  }
+
+  async reportStatus() {
+    const s = await this.settings();
+    const [codex, claude] = await Promise.all([checkStatus('codex', s.providers.codex), checkStatus('claude', s.providers.claude)]);
+    await this.postStatus({ codex, claude });
+  }
+
+  private active = new Map<Provider, Streamed>();
+
+  private async providerCommand(provider: Provider, action: ProviderAction) {
+    const s = (await this.settings()).providers[provider];
+    if (action === 'check') {
+      await this.postStatus({ [provider]: await checkStatus(provider, s) });
+      return;
+    }
+    this.active.get(provider)?.kill();
+    const at = new Date().toISOString();
+    let output = '';
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const push = (running: boolean) => this.postStatus({ [provider]: { activity: { action, running, output: output.slice(-8000), at } } });
+    const onOutput = (chunk: string) => {
+      output += chunk;
+      timer ??= setTimeout(() => ((timer = null), void push(true)), 400);
+    };
+    const started = Date.now();
+    const proc = action === 'test' ? testConnection(provider, s, onOutput) : action === 'login' ? login(provider, s, onOutput) : logout(provider, onOutput);
+    if (typeof proc === 'string') {
+      output = proc;
+      await push(false);
+      return;
+    }
+    this.active.set(provider, proc);
+    await push(true);
+    this.log(`${provider}: ${action}…`);
+    const code = await proc.done;
+    if (timer) clearTimeout(timer);
+    this.active.delete(provider);
+    const status: Partial<ProviderStatus> = { activity: { action, running: false, output: (output.trim() || `exit ${code}`).slice(-8000), at } };
+    if (action === 'test') {
+      const ok = code === 0 && /\bOK\b/.test(output);
+      status.test = { ok, at, ms: Date.now() - started, output: output.trim().slice(-2000) };
+    }
+    await this.postStatus({ [provider]: status });
+    this.log(`${provider}: ${action} exited ${code}`);
+    await this.reportStatus().catch(() => {});
   }
 
   // ----------------------------------------------------------------- merge

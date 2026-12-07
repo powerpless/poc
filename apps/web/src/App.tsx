@@ -11,6 +11,7 @@ import {
   type TaskStatus,
 } from '@agent-hub/shared';
 import { Api, loadAuth, saveAuth, type Auth } from './api.ts';
+import { SettingsView, type SettingsData } from './Settings.tsx';
 
 const AUTONOMY_INFO: Record<Autonomy, string> = {
   manual: 'Каждую задачу и каждое слияние одобряете вы',
@@ -75,10 +76,14 @@ function Login({ onLogin }: { onLogin: (a: Auth) => void }) {
 function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
   const api = useMemo(() => new Api(auth), [auth]);
   const [projects, setProjects] = useState<Project[]>([]);
-  const [selected, setSelected] = useState<string | null>(() => location.hash.slice(1) || null);
+  const [selected, setSelected] = useState<string | null>(() => (location.hash && location.hash !== '#settings' ? location.hash.slice(1) : null));
   const [state, setState] = useState<ProjectState | null>(null);
   const [online, setOnline] = useState(false);
-  const [creating, setCreating] = useState(false);
+  const [view, setView] = useState<'project' | 'new' | 'settings'>(() => (location.hash === '#settings' ? 'settings' : 'project'));
+  const creating = view === 'new';
+  const setCreating = (v: boolean) => setView(v ? 'new' : 'project');
+  const [settingsData, setSettingsData] = useState<SettingsData | null>(null);
+  const loadSettings = useCallback(() => api.get<SettingsData>('/api/settings').then(setSettingsData).catch((e) => setError(e.message)), [api]);
   const [error, setError] = useState('');
   const selectedRef = useRef(selected);
   selectedRef.current = selected;
@@ -98,7 +103,13 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
     loadProjects();
   }, [loadProjects]);
   useEffect(() => {
-    location.hash = selected ?? '';
+    loadSettings();
+  }, [loadSettings]);
+  useEffect(() => {
+    if (view === 'settings') location.hash = 'settings';
+  }, [view]);
+  useEffect(() => {
+    if (view !== 'settings') location.hash = selected ?? '';
     setState(null);
     loadState();
   }, [selected, loadState]);
@@ -109,6 +120,8 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
     return api.subscribe(
       (e) => {
         if (e.type === 'hello') return;
+        if (e.type === 'runner.status') setSettingsData((d) => (d ? { ...d, runner: e.status } : d));
+        if (e.type === 'settings.updated') setSettingsData((d) => (d ? { ...d, settings: e.settings } : d));
         if (e.type === 'project.updated') loadProjects();
         if ('projectId' in e && e.projectId === selectedRef.current) {
           clearTimeout(t);
@@ -117,10 +130,13 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
       },
       (on) => {
         setOnline(on);
-        if (on) loadState();
+        if (on) {
+          loadState();
+          loadSettings();
+        }
       },
     );
-  }, [api, loadProjects, loadState]);
+  }, [api, loadProjects, loadState, loadSettings]);
 
   const act = async (fn: () => Promise<unknown>) => {
     setError('');
@@ -144,12 +160,16 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
         </button>
         <nav>
           {projects.map((p) => (
-            <button key={p.id} className={`proj ${p.id === selected ? 'active' : ''}`} onClick={() => (setCreating(false), setSelected(p.id))}>
+            <button key={p.id} className={`proj ${p.id === selected ? 'active' : ''}`} onClick={() => (setView('project'), setSelected(p.id))}>
               <span className={`badge ${p.status}`}>{p.status === 'running' ? '●' : '❚❚'}</span>
               <span className="name">{p.name}</span>
             </button>
           ))}
         </nav>
+        <button className={`ghost nav-settings ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}>
+          ⚙ Настройки
+          {settingsData && !settingsData.runner.online && <span className="warn-dot" title="Runner не подключён" />}
+        </button>
         <button className="ghost" onClick={onLogout}>
           Выйти
         </button>
@@ -160,7 +180,9 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
             {error}
           </div>
         )}
-        {creating ? (
+        {view === 'settings' ? (
+          <SettingsView api={api} data={settingsData} reload={loadSettings} />
+        ) : creating ? (
           <NewProject
             api={api}
             onCreated={(id) => {

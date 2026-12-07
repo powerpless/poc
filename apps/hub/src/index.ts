@@ -57,6 +57,7 @@ app.setErrorHandler((err, _req, reply) => {
 // --------------------------------------------------------------- live events
 
 const sockets = new Set<{ send: (s: string) => void }>();
+const runnerSockets = new Set<unknown>();
 store.on((e: HubEvent) => {
   const payload = JSON.stringify(e);
   for (const s of sockets) s.send(payload);
@@ -68,11 +69,14 @@ app.get('/ws', { websocket: true }, (socket, req) => {
     return;
   }
   sockets.add(socket);
+  const isRunner = (req.query as Record<string, string>)?.role === 'runner';
+  if (isRunner) runnerSockets.add(socket);
   socket.send(JSON.stringify({ type: 'hello' }));
   const ping = setInterval(() => socket.ping(), 25_000);
   socket.on('close', () => {
     clearInterval(ping);
     sockets.delete(socket);
+    if (isRunner && runnerSockets.delete(socket) && runnerSockets.size === 0) store.setRunnerStatus({ online: false });
   });
 });
 
@@ -154,7 +158,39 @@ app.register(async (api) => {
     return store.resolveApproval((req.params as any).id, decision, response);
   });
 
+  // ---- settings: provider connections
+  const providerParam = (req: FastifyRequest) => z.enum(['codex', 'claude']).parse((req.params as any).provider);
+
+  api.get('/settings', async () => ({ settings: store.getSettings(), runner: store.getRunnerStatus() }));
+
+  api.put('/settings/providers/:provider', async (req) => {
+    const patch = z
+      .object({
+        enabled: z.boolean().optional(),
+        authMode: z.enum(['cli', 'subscription', 'api_key']).optional(),
+        apiKey: z.string().optional(),
+        oauthToken: z.string().optional(),
+        baseUrl: z.string().refine((s) => s === '' || /^https?:\/\//.test(s), 'base URL must start with http(s)://').optional(),
+        model: z.string().optional(),
+        effort: z.enum(['', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max']).optional(),
+        profile: z.string().regex(/^[A-Za-z0-9_.-]*$/).optional(),
+      })
+      .parse(req.body);
+    return store.updateProviderSettings(providerParam(req), patch);
+  });
+
+  api.post('/settings/providers/:provider/:action', async (req) => {
+    const action = z.enum(['check', 'test', 'login', 'logout']).parse((req.params as any).action);
+    store.runnerCommand(providerParam(req), action);
+    return { ok: true };
+  });
+
   // ---- runner-only endpoints (same admin token for now)
+  api.get('/runner/settings', async () => store.getSettingsRaw());
+  api.post('/runner/status', async (req) => {
+    store.setRunnerStatus({ ...(req.body as any), online: true });
+    return { ok: true };
+  });
   api.get('/runner/projects/:id/agents', async (req) => store.listAgentsWithTokens((req.params as any).id));
 
   api.post('/runner/runs', async (req) => {

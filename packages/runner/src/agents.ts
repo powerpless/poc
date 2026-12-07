@@ -1,10 +1,13 @@
-import type { AgentWithToken, Autonomy, Project, Role } from '@agent-hub/shared';
+import type { AgentWithToken, Autonomy, Project, ProviderSettings, Role } from '@agent-hub/shared';
+import { claudeConnection, codexConnection } from './providers.ts';
 import { agentBranch } from '@agent-hub/shared';
 
 export interface Invocation {
   command: string;
   args: string[];
   env: Record<string, string>;
+  /** Inherited env vars to drop (e.g. API keys when using a subscription). */
+  unset: string[];
   stdin: string;
   /** Turns one line of stdout into a short human-readable log line (or null to skip). */
   summarize: (line: string) => string | null;
@@ -19,6 +22,7 @@ export interface InvocationInput {
   mcpUrl: string;
   reasons: string[];
   notes: string[];
+  settings: ProviderSettings;
 }
 
 const TOKEN_ENV = 'AGENT_HUB_TOKEN';
@@ -74,9 +78,10 @@ function codex(i: InvocationInput, prompt: string): Invocation {
   // `codex exec` cannot prompt, so hub tools must be pre-approved or every call fails.
   args.push('-c', 'mcp_servers.hub.default_tools_approval_mode="approve"');
   args.push(...codexSandbox(i.project.autonomy, i.agent.role, i.repoGitDir));
-  if (i.agent.model) args.push('-m', i.agent.model);
+  const conn = codexConnection(i.settings, i.agent.model);
+  args.push(...conn.args);
   args.push('-'); // prompt from stdin
-  return { command: 'codex', args, env: { [TOKEN_ENV]: i.agent.token }, stdin: prompt, summarize: summarizeCodex };
+  return { command: 'codex', args, env: { ...conn.env, [TOKEN_ENV]: i.agent.token }, unset: conn.unset, stdin: prompt, summarize: summarizeCodex };
 }
 
 function codexSandbox(autonomy: Autonomy, role: Role, gitDir: string): string[] {
@@ -125,8 +130,9 @@ function claude(i: InvocationInput, prompt: string): Invocation {
   };
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--mcp-config', JSON.stringify(mcpConfig), '--strict-mcp-config'];
   args.push(...claudePermissions(i.project.autonomy, i.agent.role));
-  if (i.agent.model) args.push('--model', i.agent.model);
-  return { command: 'claude', args, env: { [TOKEN_ENV]: i.agent.token }, stdin: prompt, summarize: summarizeClaude };
+  const conn = claudeConnection(i.settings, i.agent.model);
+  args.push(...conn.args);
+  return { command: 'claude', args, env: { ...conn.env, [TOKEN_ENV]: i.agent.token }, unset: conn.unset, stdin: prompt, summarize: summarizeClaude };
 }
 
 function claudePermissions(autonomy: Autonomy, role: Role): string[] {
