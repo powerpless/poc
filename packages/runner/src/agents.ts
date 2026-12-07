@@ -35,6 +35,8 @@ const TOKEN_ENV = 'AGENT_HUB_TOKEN';
 const MEDIA_TOKEN_ENV = 'AGENT_HUB_MEDIA_TOKEN';
 /** TTS of a long script can take a while. */
 const MEDIA_TOOL_TIMEOUT_SEC = 300;
+/** Hub tools that register artifacts wait for the runner to hash and upload files. */
+const HUB_TOOL_TIMEOUT_SEC = 900;
 
 /** The prompt is rebuilt from the agent's current DB settings on every turn (see packages/shared/src/prompt.ts). */
 export function buildInvocation(i: InvocationInput): Invocation {
@@ -50,6 +52,8 @@ function codex(i: InvocationInput, prompt: string): Invocation {
   args.push('-c', `mcp_servers.hub.bearer_token_env_var=${JSON.stringify(TOKEN_ENV)}`);
   // `codex exec` cannot prompt, so hub tools must be pre-approved or every call fails.
   args.push('-c', 'mcp_servers.hub.default_tools_approval_mode="approve"');
+  // Artifact registration streams files to the hub through the runner; large media can take minutes.
+  args.push('-c', `mcp_servers.hub.tool_timeout_sec=${HUB_TOOL_TIMEOUT_SEC}`);
   const env: Record<string, string> = { [TOKEN_ENV]: i.agent.token };
   if (i.media) {
     args.push('-c', `mcp_servers.media.url=${JSON.stringify(i.media.url)}`);
@@ -111,11 +115,10 @@ function claude(i: InvocationInput, prompt: string): Invocation {
   const servers: Record<string, unknown> = {
     hub: { type: 'http', url: i.mcpUrl, headers: { Authorization: `Bearer \${${TOKEN_ENV}}` } },
   };
-  const env: Record<string, string> = { [TOKEN_ENV]: i.agent.token };
+  const env: Record<string, string> = { [TOKEN_ENV]: i.agent.token, MCP_TOOL_TIMEOUT: String(HUB_TOOL_TIMEOUT_SEC * 1000) };
   if (i.media) {
     servers.media = { type: 'http', url: i.media.url, headers: { Authorization: `Bearer \${${MEDIA_TOKEN_ENV}}` } };
     env[MEDIA_TOKEN_ENV] = i.media.token;
-    env.MCP_TOOL_TIMEOUT = String(MEDIA_TOOL_TIMEOUT_SEC * 1000);
   }
   const args = ['-p', '--output-format', 'stream-json', '--verbose', '--mcp-config', JSON.stringify({ mcpServers: servers }), '--strict-mcp-config'];
   args.push(...claudePermissions(i.project.autonomy, i.agent.role, i.media ? ['mcp__hub', 'mcp__media'] : ['mcp__hub'], i.project.kind === 'production'));

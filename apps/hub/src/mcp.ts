@@ -1,6 +1,20 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { HUMAN, agentBranch, type Agent, type Message, type Task } from '@agent-hub/shared';
+import {
+  ARTIFACT_TYPES,
+  HUMAN,
+  agentBranch,
+  guessArtifactType,
+  isTextMime,
+  normalizeProjectRelPath,
+  type Agent,
+  type Artifact,
+  type ArtifactIngestResult,
+  type ArtifactRef,
+  type ArtifactVersion,
+  type Message,
+  type Task,
+} from '@agent-hub/shared';
 import type { Store } from './store.ts';
 
 const text = (value: unknown) => ({
@@ -15,8 +29,26 @@ const fmtTask = (t: Task) =>
   (t.summary ? `\n  executor summary: ${t.summary}` : '') +
   (t.deliverables?.length ? `\n  deliverables: ${t.deliverables.join(', ')}` : '');
 
+/** Capabilities the MCP server needs from the hub process (files are only reachable through the runner). */
+export interface McpServices {
+  /** Ask the runner to read/verify/hash/snapshot/upload a project file. */
+  ingest: (projectId: string, path: string) => Promise<ArtifactIngestResult>;
+  /** Text of a stored blob if it exists and is at most `max` bytes. */
+  readBlobText: (projectId: string, sha256: string, max: number) => Promise<string | null>;
+}
+
+const kb = (n: number) => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
+const fmtVersion = (v: ArtifactVersion) =>
+  `v${v.version}: ${v.path} · ${v.mime} · ${kb(v.size)} · sha256 ${v.sha256} · by ${v.author}${v.taskId ? ` · task ${v.taskId}` : ''} · ${v.createdAt}` +
+  `\n    exact copy (read-only): ${v.snapshotPath}${v.note ? `\n    note: ${v.note}` : ''}`;
+const fmtArtifact = (a: Artifact) => {
+  const v = a.versions?.[0];
+  return `${a.id} [${a.type}] "${a.name}" v${a.latestVersion} — ${a.path}${v ? ` (${kb(v.size)}, ${v.mime})` : ''} · by ${a.author}${a.taskId ? ` · task ${a.taskId}` : ''}${a.description ? `\n  ${a.description}` : ''}`;
+};
+const TEXT_INLINE_MAX = 64 * 1024;
+
 /** Build an MCP server bound to one authenticated agent. */
-export function buildMcpServer(store: Store, agent: Agent): McpServer {
+export function buildMcpServer(store: Store, agent: Agent, services: McpServices): McpServer {
   const server = new McpServer({ name: 'agent-hub', version: '0.1.0' });
   const pid = agent.projectId;
   const project = store.getProject(pid);
@@ -190,8 +222,144 @@ export function buildMcpServer(store: Store, agent: Agent): McpServer {
         },
       },
       ({ taskId, summary, files }) =>
-        guard(() => `Task ${store.submitForReview(pid, agent.name, taskId, summary, files ?? []).id} submitted for review.`),
+        guard(async () => {
+          let refs: ArtifactRef[] = [];
+          if (project.kind === 'production') {
+            // Bind the review to exact, immutable versions: register each file (or add a version if it changed).
+            refs = await ingestDeliverables(taskId, files ?? []);
+          }
+          const t = store.submitForReview(pid, agent.name, taskId, summary, files ?? [], refs);
+          return `Task ${t.id} submitted for review.${refs.length ? `\nArtifact versions: ${refs.map((r) => `${r.path} → ${r.artifactId} v${r.version}`).join(', ')}` : ''}`;
+        }),
     );
+  }
+
+  // ------------------------------------------------------------- artifacts
+  // Production projects only: development projects keep git as their history.
+
+  /** Register or version every deliverable; unchanged files reuse their latest version. */
+  async function ingestDeliverables(taskId: string, files: string[]): Promise<ArtifactRef[]> {
+    const refs: ArtifactRef[] = [];
+    const seen = new Set<string>();
+    for (const raw of files) {
+      const path = normalizeProjectRelPath(raw);
+      if (!path) throw new Error(`invalid file path "${raw}"`);
+      if (seen.has(path)) continue;
+      seen.add(path);
+      const file = await services.ingest(pid, path);
+      const existing = store.artifacts.findByPath(pid, file.path);
+      const r = existing
+        ? store.artifacts.addVersion(existing.id, { author: agent.name, taskId, note: `submitted for task ${taskId}` }, file)
+        : store.artifacts.register(pid, { name: file.path.split('/').pop()!, type: guessArtifactType(file.path), author: agent.name, taskId }, file);
+      refs.push(store.artifacts.ref(r.artifact, r.version));
+    }
+    return refs;
+  }
+
+  if (project.kind === 'production') {
+    const typeEnum = z.enum(ARTIFACT_TYPES);
+
+    server.registerTool(
+      'list_artifacts',
+      {
+        description: 'List registered artifacts (results) of the project, optionally for one task or of one type. Shows the latest version of each.',
+        inputSchema: { taskId: z.string().optional(), type: typeEnum.optional() },
+      },
+      ({ taskId, type }) =>
+        guard(() => {
+          const list = store.artifacts.list(pid, { taskId, type });
+          return list.map(fmtArtifact).join('\n') || '(no artifacts)';
+        }),
+    );
+
+    server.registerTool(
+      'get_artifact',
+      {
+        description:
+          'Metadata of an artifact and its version history. `version` selects a specific version (default: latest); the result includes `exact copy` — a read-only path (relative to the working directory) holding exactly that version. ' +
+          'Set include_text=true to get the content inline for small text files (≤64 KB). Binary files are never returned inline — open the exact-copy path instead.',
+        inputSchema: { artifactId: z.string(), version: z.number().int().min(1).optional(), include_text: z.boolean().optional() },
+      },
+      ({ artifactId, version, include_text }) =>
+        guard(async () => {
+          const a = store.artifacts.get(artifactId);
+          if (a.projectId !== pid) throw new Error('artifact belongs to another project');
+          const v = store.artifacts.getVersion(artifactId, version);
+          const lines = [
+            `${a.id} [${a.type}] "${a.name}" — latest v${a.latestVersion}`,
+            a.description ? `description: ${a.description}` : '',
+            `requested version:\n  ${fmtVersion(v)}`,
+            `history:\n${a.versions!.map((x) => `  ${fmtVersion(x)}`).join('\n')}`,
+          ].filter(Boolean);
+          if (include_text) {
+            if (!isTextMime(v.mime)) lines.push('content: (binary — read the exact-copy path)');
+            else if (v.size > TEXT_INLINE_MAX) lines.push(`content: (too large to inline: ${kb(v.size)} — read the exact-copy path)`);
+            else {
+              const t = v.storedOnHub ? await services.readBlobText(pid, v.sha256, TEXT_INLINE_MAX) : null;
+              lines.push(t === null ? 'content: (not stored on the hub — read the exact-copy path)' : `content:\n${t}`);
+            }
+          }
+          return lines.join('\n');
+        }),
+    );
+
+    if (!isArchitect) {
+      server.registerTool(
+        'register_artifact',
+        {
+          description:
+            'Register a file from the working directory as a new artifact (version 1). The runner verifies the file is inside the project, computes SHA-256, keeps an immutable copy and uploads it to the hub. ' +
+            'Use the most specific type. If the file is already registered, use create_artifact_version instead.',
+          inputSchema: {
+            path: z.string().min(1).max(500).describe('File path relative to the working directory'),
+            type: typeEnum,
+            name: z.string().min(1).max(200).optional().describe('Human-readable title (default: file name)'),
+            description: z.string().max(2000).optional(),
+            taskId: z.string().optional(),
+            note: z.string().max(1000).optional(),
+          },
+        },
+        ({ path, type, name, description, taskId, note }) =>
+          guard(async () => {
+            const rel = normalizeProjectRelPath(path);
+            if (!rel) throw new Error('path must be relative to the working directory, without ".."');
+            if (taskId) store.getTask(pid, taskId);
+            const file = await services.ingest(pid, rel);
+            const r = store.artifacts.register(pid, { name: name ?? file.path.split('/').pop()!, description, type, author: agent.name, taskId: taskId ?? null, note }, file);
+            return `Registered ${r.artifact.id} v1: ${file.path} (${kb(file.size)}, sha256 ${file.sha256}).`;
+          }),
+      );
+
+      server.registerTool(
+        'create_artifact_version',
+        {
+          description:
+            'Register the current content of an artifact\'s file as a new immutable version (previous versions are kept). Defaults to the artifact\'s current path; pass `path` if the file moved. ' +
+            'If the content did not change, no version is created.',
+          inputSchema: {
+            artifactId: z.string(),
+            path: z.string().min(1).max(500).optional(),
+            note: z.string().max(1000).optional().describe('What changed in this version'),
+            taskId: z.string().optional(),
+            name: z.string().min(1).max(200).optional(),
+            description: z.string().max(2000).optional(),
+          },
+        },
+        ({ artifactId, path, note, taskId, name, description }) =>
+          guard(async () => {
+            const a = store.artifacts.get(artifactId);
+            if (a.projectId !== pid) throw new Error('artifact belongs to another project');
+            const rel = path ? normalizeProjectRelPath(path) : a.path;
+            if (!rel) throw new Error('path must be relative to the working directory, without ".."');
+            if (taskId) store.getTask(pid, taskId);
+            const file = await services.ingest(pid, rel);
+            const r = store.artifacts.addVersion(artifactId, { author: agent.name, taskId: taskId ?? null, note, name, description }, file);
+            return r.unchanged
+              ? `Unchanged: ${file.path} is identical to ${artifactId} v${r.version.version} — no new version created.`
+              : `Created ${artifactId} v${r.version.version}: ${file.path} (${kb(file.size)}, sha256 ${file.sha256}).`;
+          }),
+      );
+    }
   }
 
   return server;

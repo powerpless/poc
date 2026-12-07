@@ -100,6 +100,8 @@ export interface Task {
   summary: string;
   /** Files the executor reported as the result (paths relative to the project directory). */
   deliverables: string[];
+  /** Production: the exact artifact versions submitted for review (set by submit_for_review). */
+  artifactVersions: ArtifactRef[];
   createdAt: string;
   updatedAt: string;
 }
@@ -128,6 +130,8 @@ export interface Approval {
   details: string;
   status: 'pending' | 'approved' | 'rejected';
   response: string;
+  /** Artifact versions this decision is about (production acceptance). */
+  artifactVersions: ArtifactRef[];
   createdAt: string;
 }
 
@@ -150,6 +154,7 @@ export interface ProjectState {
   approvals: Approval[];
   runs: Run[];
   media: Media[];
+  artifacts: Artifact[];
 }
 
 // ---------------------------------------------------------------- providers
@@ -239,6 +244,131 @@ export interface Settings {
   elevenlabs: ElevenLabsSettings;
 }
 
+// --------------------------------------------------------------- artifacts
+
+export const ARTIFACT_TYPES = [
+  'TEXT',
+  'DOCUMENT',
+  'RESEARCH',
+  'SCRIPT',
+  'STORYBOARD',
+  'IMAGE',
+  'AUDIO',
+  'VIDEO',
+  'SUBTITLE',
+  'SOURCE_CODE',
+  'REPORT',
+  'METADATA',
+  'OTHER',
+] as const;
+export type ArtifactType = (typeof ARTIFACT_TYPES)[number];
+
+/** One immutable version of an artifact. */
+export interface ArtifactVersion {
+  id: string;
+  artifactId: string;
+  projectId: string;
+  version: number;
+  taskId: string | null;
+  author: string;
+  /** Path of the source file in the project directory at registration time. */
+  path: string;
+  /** Immutable copy on the runner, relative to the project directory (.agent-hub/versions/…). */
+  snapshotPath: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  note: string;
+  /** A copy is stored on the hub and can be downloaded from the UI. */
+  storedOnHub: boolean;
+  createdAt: string;
+}
+
+export interface Artifact {
+  id: string;
+  projectId: string;
+  /** Task the artifact was first registered for. */
+  taskId: string | null;
+  name: string;
+  description: string;
+  type: ArtifactType;
+  /** Agent (or human) that registered it. */
+  author: string;
+  /** Current path in the project directory (path of the latest version). */
+  path: string;
+  latestVersion: number;
+  createdAt: string;
+  /** Present in list responses: all versions, newest first. */
+  versions?: ArtifactVersion[];
+}
+
+/** Reference to a specific version — what tasks and approvals bind to. */
+export interface ArtifactRef {
+  artifactId: string;
+  version: number;
+  name?: string;
+  path?: string;
+  sha256?: string;
+}
+
+const EXT_TYPES: [RegExp, ArtifactType][] = [
+  [/\.(png|jpe?g|gif|webp|svg|bmp|tiff?|avif|heic)$/i, 'IMAGE'],
+  [/\.(mp3|wav|ogg|opus|flac|m4a|aac|aiff?)$/i, 'AUDIO'],
+  [/\.(mp4|mov|mkv|webm|avi|m4v)$/i, 'VIDEO'],
+  [/\.(srt|vtt|ass|ssa|sub)$/i, 'SUBTITLE'],
+  [/\.(pdf|docx?|odt|rtf|pptx?|odp|xlsx?|ods|md|markdown|html?)$/i, 'DOCUMENT'],
+  [/\.(json|ya?ml|xml|toml|csv|tsv)$/i, 'METADATA'],
+  [/\.(ts|tsx|js|jsx|mjs|cjs|py|rb|go|rs|java|kt|cs|cpp|cc|c|h|hpp|php|swift|sh|ps1|sql|css|scss|vue|svelte)$/i, 'SOURCE_CODE'],
+  [/\.(txt|log)$/i, 'TEXT'],
+];
+
+/** Best-guess artifact type from a file name (agents may override). */
+export function guessArtifactType(path: string): ArtifactType {
+  for (const [re, t] of EXT_TYPES) if (re.test(path)) return t;
+  return 'OTHER';
+}
+
+const MIME: Record<string, string> = {
+  png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', gif: 'image/gif', webp: 'image/webp', svg: 'image/svg+xml', bmp: 'image/bmp',
+  tif: 'image/tiff', tiff: 'image/tiff', avif: 'image/avif', heic: 'image/heic',
+  mp3: 'audio/mpeg', wav: 'audio/wav', ogg: 'audio/ogg', opus: 'audio/ogg', flac: 'audio/flac', m4a: 'audio/mp4', aac: 'audio/aac', aif: 'audio/aiff', aiff: 'audio/aiff',
+  mp4: 'video/mp4', mov: 'video/quicktime', mkv: 'video/x-matroska', webm: 'video/webm', avi: 'video/x-msvideo', m4v: 'video/mp4',
+  srt: 'application/x-subrip', vtt: 'text/vtt', ass: 'text/x-ssa', ssa: 'text/x-ssa',
+  pdf: 'application/pdf', doc: 'application/msword', docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  odt: 'application/vnd.oasis.opendocument.text', rtf: 'application/rtf', ppt: 'application/vnd.ms-powerpoint',
+  pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation', xls: 'application/vnd.ms-excel',
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  md: 'text/markdown', markdown: 'text/markdown', html: 'text/html', htm: 'text/html', txt: 'text/plain', log: 'text/plain', csv: 'text/csv', tsv: 'text/tab-separated-values',
+  json: 'application/json', yaml: 'application/yaml', yml: 'application/yaml', xml: 'application/xml', toml: 'application/toml',
+  js: 'text/javascript', mjs: 'text/javascript', ts: 'text/plain', tsx: 'text/plain', py: 'text/x-python', css: 'text/css', sh: 'text/x-shellscript',
+  zip: 'application/zip',
+};
+
+export function guessMime(path: string): string {
+  const ext = path.split('.').pop()?.toLowerCase() ?? '';
+  return MIME[ext] ?? 'application/octet-stream';
+}
+
+/** Textual content that may be returned inline (small files only). */
+export const isTextMime = (mime: string) => /^text\//.test(mime) || /(json|yaml|xml|toml|x-subrip|markdown|x-ssa)/.test(mime);
+
+/** Messages over the runner socket: the hub asks, the runner answers via POST /api/runner/requests/:id. */
+export interface ArtifactIngestRequest {
+  requestId: string;
+  projectId: string;
+  /** Path relative to the project directory. */
+  path: string;
+}
+
+export interface ArtifactIngestResult {
+  path: string;
+  snapshotPath: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  storedOnHub: boolean;
+}
+
 export interface Media {
   id: string;
   projectId: string;
@@ -307,6 +437,9 @@ export type HubEvent =
   | { type: 'messages.deleted'; projectId: string; ids: number[] | null }
   | { type: 'project.deleted'; projectId: string }
   | { type: 'media.created'; projectId: string; media: Media }
+  | { type: 'artifact.updated'; projectId: string; artifact: Artifact }
+  /** Runner instruction: read, hash, snapshot and upload a file from the project directory. */
+  | { type: 'artifact.ingest'; projectId: string; request: ArtifactIngestRequest }
   /** Runner instruction: make sure the repo exists (clone it) and report. */
   | { type: 'project.prepare'; projectId: string }
   /** Runner instruction: fetch/fast-forward base from origin, optionally push. */
@@ -350,6 +483,26 @@ export function dirsOverlap(a: string, b: string): boolean {
   const y = normalizeDirForCompare(b);
   if (!x || !y) return false;
   return x === y || x.startsWith(y + '/') || y.startsWith(x + '/');
+}
+
+const TRANSLIT: Record<string, string> = {
+  а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'e', ж: 'zh', з: 'z', и: 'i', й: 'y', к: 'k', л: 'l', м: 'm', н: 'n',
+  о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ф: 'f', х: 'h', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'sch', ъ: '', ы: 'y', ь: '',
+  э: 'e', ю: 'yu', я: 'ya', і: 'i', ї: 'yi', є: 'ye', ґ: 'g', ә: 'a', ғ: 'g', қ: 'k', ң: 'n', ө: 'o', ұ: 'u', ү: 'u', һ: 'h',
+};
+
+/** Folder-safe slug: Cyrillic transliterated ("Тест 2" → "test-2"), anything else non-alphanumeric → "-". */
+export function slugify(name: string, fallback = 'project'): string {
+  const s = [...name.toLowerCase()]
+    .map((ch) => TRANSLIT[ch] ?? ch)
+    .join('')
+    .normalize('NFKD')
+    .replace(/[̀-ͯ]/g, '')
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48)
+    .replace(/-+$/g, '');
+  return s || fallback;
 }
 
 /** Branch an agent works on inside its worktree. */

@@ -91,6 +91,40 @@ export function openDb(path: string): DatabaseSync {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS artifacts (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      task_id TEXT,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      type TEXT NOT NULL,
+      created_by TEXT NOT NULL,
+      path TEXT NOT NULL,
+      latest_version INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS artifacts_project ON artifacts(project_id, created_at);
+
+    -- Immutable: rows are only ever inserted.
+    CREATE TABLE IF NOT EXISTS artifact_versions (
+      id TEXT PRIMARY KEY,
+      artifact_id TEXT NOT NULL REFERENCES artifacts(id) ON DELETE CASCADE,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      version INTEGER NOT NULL,
+      task_id TEXT,
+      author TEXT NOT NULL,
+      path TEXT NOT NULL,
+      snapshot_path TEXT NOT NULL,
+      mime TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      sha256 TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      stored_on_hub INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL,
+      UNIQUE(artifact_id, version)
+    );
+    CREATE INDEX IF NOT EXISTS artifact_versions_sha ON artifact_versions(project_id, sha256);
+
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -130,4 +164,7 @@ function migrate(db: DatabaseSync) {
   add('projects', 'kind', "TEXT NOT NULL DEFAULT 'development'");
   // Files the executor reported as a task's result (JSON array of paths relative to the project dir).
   add('tasks', 'deliverables', "TEXT NOT NULL DEFAULT '[]'");
+  // Artifact versions bound to a task submission / an acceptance decision (JSON array of ArtifactRef).
+  add('tasks', 'artifact_versions', "TEXT NOT NULL DEFAULT '[]'");
+  add('approvals', 'artifact_versions', "TEXT NOT NULL DEFAULT '[]'");
 }

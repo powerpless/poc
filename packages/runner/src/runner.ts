@@ -5,8 +5,10 @@ import { createInterface } from 'node:readline';
 import {
   HUMAN,
   agentBranch,
+  slugify,
   audioFormatInfo,
   type AgentWithToken,
+  type ArtifactIngestRequest,
   type GitSettings,
   type HubEvent,
   type Project,
@@ -20,6 +22,7 @@ import { buildEnv, checkStatus, login, logout, testConnection, type Streamed } f
 import { buildInvocation } from './agents.ts';
 import { MediaMcpHost } from './media-mcp.ts';
 import { ensureWorkdir } from './workdir.ts';
+import { fileBody, ingestFile } from './artifacts.ts';
 import { existsSync } from 'node:fs';
 import {
   authorEnv,
@@ -146,6 +149,9 @@ export class Runner {
       case 'project.updated':
         this.projects.set(e.projectId, e.project);
         break;
+      case 'artifact.ingest':
+        void this.ingest(e.request);
+        break;
       case 'project.prepare':
         void this.prepare(e.projectId);
         break;
@@ -224,7 +230,7 @@ export class Runner {
       const fresh = await this.project(p.id); // another call may have cloned meanwhile
       Object.assign(p, fresh);
       if (!p.repoPath) {
-        const slug = p.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project';
+        const slug = slugify(p.name);
         const path = join(this.opts.workspace, 'repos', `${slug}-${p.id}`);
         if (p.repoUrl) {
           this.log(`cloning ${redactUrl(p.repoUrl)} → ${path}`);
@@ -300,7 +306,7 @@ export class Runner {
       const others = ((await this.api('GET', '/api/projects')) as Project[]).filter((x) => x.id !== p.id && x.repoPath).map((x) => x.repoPath);
       const check = { workspace: this.opts.workspace, otherProjectDirs: others };
       if (!p.repoPath) {
-        const slug = p.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project';
+        const slug = slugify(p.name);
         const dir = ensureWorkdir(join(this.opts.workspace, 'projects', `${slug}-${p.id}`), check);
         await this.api('PATCH', `/api/projects/${p.id}`, { repoPath: dir });
         p.repoPath = dir;
@@ -309,6 +315,36 @@ export class Runner {
       }
       return ensureWorkdir(p.repoPath, check);
     });
+  }
+
+  /**
+   * Hub request: register a project file as an artifact version. All file access happens here, on the
+   * runner; only metadata goes back to the hub, and the bytes are streamed to the hub's blob store.
+   */
+  private async ingest(req: ArtifactIngestRequest) {
+    const reply = (body: unknown) => this.api('POST', `/api/runner/requests/${req.requestId}`, body).catch(() => {});
+    try {
+      const p = await this.project(req.projectId);
+      if (p.kind !== 'production') throw new Error('реестр артефактов доступен только в production-проектах');
+      const dir = await this.workdirFor(p);
+      const base = this.opts.hubUrl.replace(/\/$/, '');
+      const result = await ingestFile(dir, req.path, {
+        exists: (sha) => this.api('GET', `/api/runner/blobs/${p.id}/${sha}`),
+        upload: async (sha, file, size) => {
+          const r = await fetch(`${base}/api/runner/blobs/${p.id}/${sha}`, {
+            method: 'PUT',
+            headers: { authorization: `Bearer ${this.opts.token}`, 'content-type': 'application/octet-stream', 'content-length': String(size) },
+            body: fileBody(file),
+            duplex: 'half',
+          } as RequestInit);
+          if (!r.ok) throw new Error(`загрузка на хаб не удалась: HTTP ${r.status} ${(await r.text()).slice(0, 300)}`);
+        },
+      });
+      this.log(`artifact ${result.path} (${result.size} B, ${result.sha256.slice(0, 12)}…) ingested`);
+      await reply({ ok: true, result });
+    } catch (e) {
+      await reply({ ok: false, error: (e as Error).message });
+    }
   }
 
   private worktreePath(p: Project, agent: string) {

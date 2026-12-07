@@ -233,3 +233,25 @@ button.fit { justify-self: start; }
 .deliverables { margin: 0; padding-left: 18px; font-size: 12px; }
 .deliverables code { background: var(--code); padding: 0 4px; border-radius: 4px; word-break: break-all; }
 @media (max-width: 720px) { .segmented.two { grid-template-columns: 1fr; } .seg-hint { display: block; } }
+
+/* artifacts */
+.pane-tabs { display: flex; gap: 4px; margin-bottom: 10px; }
+.pane-tabs button { flex: 1; }
+.pane-tabs button.active { background: var(--accent); color: var(--accent-text); border-color: var(--accent); }
+.artifacts { display: flex; flex-direction: column; gap: 8px; }
+.artifact-filter { display: flex; flex-direction: row; align-items: center; gap: 8px; }
+.artifact-filter select { flex: 1; }
+.artifact { border: 1px solid var(--border); border-radius: 10px; padding: 8px 10px; display: grid; gap: 4px; }
+.artifact.open { border-color: var(--accent); }
+.artifact-head { display: flex; align-items: center; gap: 8px; border: 0; background: transparent; padding: 0; text-align: left; width: 100%; }
+.aname { font-weight: 600; flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.atype { font-size: 11px; padding: 1px 8px; border-radius: 99px; background: var(--system); white-space: nowrap; }
+.atype.IMAGE, .atype.VIDEO, .atype.AUDIO { background: var(--human); }
+.ameta, .vdetails { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+.ameta span { overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+.versions { display: grid; gap: 6px; border-top: 1px dashed var(--border); padding-top: 6px; margin-top: 2px; }
+.version { display: grid; gap: 2px; padding: 4px 0; }
+.version + .version { border-top: 1px dotted var(--border); }
+.vline { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.vline .dl, .approval a { color: var(--accent); }
+.vline .dl { margin-left: auto; }

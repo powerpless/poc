@@ -1,3 +1,4 @@
+import { ArtifactRegistry } from './artifacts.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
@@ -5,6 +6,7 @@ import {
   dirsOverlap,
   normalizeProjectRelPath,
   type ProjectKind,
+  type ArtifactRef,
   type AgentSettingsPatch,
   DEFAULT_GIT_SETTINGS,
   DEFAULT_PROVIDER_SETTINGS,
@@ -39,6 +41,22 @@ type Row = Record<string, any>;
 const now = () => new Date().toISOString();
 const shortId = (p: string) => `${p}_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
 const LOG_CAP = 60_000;
+const parseRefs = (v: unknown): ArtifactRef[] => {
+  try {
+    const a = JSON.parse(String(v ?? '[]'));
+    return Array.isArray(a) ? a : [];
+  } catch {
+    return [];
+  }
+};
+/** Deliverables with their bound artifact versions, for approval details. */
+const fmtDeliverables = (t: Task) =>
+  t.deliverables
+    .map((d) => {
+      const r = t.artifactVersions.find((x) => x.path === d);
+      return r ? `- ${d} — artifact ${r.artifactId} v${r.version} (sha256 ${r.sha256?.slice(0, 12)}…)` : `- ${d}`;
+    })
+    .join('\n') || '(none)';
 const parseList = (v: unknown): string[] => {
   try {
     const a = JSON.parse(String(v ?? '[]'));
@@ -97,6 +115,7 @@ const toTask = (r: Row): Task => ({
   reviewNotes: r.review_notes,
   summary: r.summary,
   deliverables: parseList(r.deliverables),
+  artifactVersions: parseRefs(r.artifact_versions),
   createdAt: r.created_at,
   updatedAt: r.updated_at,
 });
@@ -133,6 +152,7 @@ const toApproval = (r: Row): Approval => ({
   details: r.details,
   status: r.status,
   response: r.response,
+  artifactVersions: parseRefs(r.artifact_versions),
   createdAt: r.created_at,
 });
 const toRun = (r: Row): Run => ({
@@ -164,7 +184,12 @@ export interface CreateProjectInput {
 export class Store {
   private listeners = new Set<(e: HubEvent) => void>();
 
-  constructor(private db: DatabaseSync) {}
+  /** Artifact registry (production projects). */
+  readonly artifacts: ArtifactRegistry;
+
+  constructor(private db: DatabaseSync) {
+    this.artifacts = new ArtifactRegistry(db, (e) => this.emit(e));
+  }
 
   on(fn: (e: HubEvent) => void) {
     this.listeners.add(fn);
@@ -301,6 +326,7 @@ export class Store {
       approvals: this.db.prepare('SELECT * FROM approvals WHERE project_id = ? ORDER BY created_at DESC LIMIT 100').all(id).map(toApproval),
       runs: this.db.prepare('SELECT * FROM runs WHERE project_id = ? ORDER BY started_at DESC LIMIT 30').all(id).map(toRun),
       media: this.listMedia(id),
+      artifacts: this.artifacts.list(id),
     };
   }
 
@@ -489,7 +515,7 @@ export class Store {
     return toTask(r);
   }
 
-  private patchTask(projectId: string, id: string, patch: Partial<Record<'status' | 'assignee' | 'iterations' | 'review_notes' | 'summary' | 'deliverables', any>>): Task {
+  private patchTask(projectId: string, id: string, patch: Partial<Record<'status' | 'assignee' | 'iterations' | 'review_notes' | 'summary' | 'deliverables' | 'artifact_versions', any>>): Task {
     for (const [k, v] of Object.entries(patch)) {
       this.db.prepare(`UPDATE tasks SET ${k} = ?, updated_at = ? WHERE project_id = ? AND id = ?`).run(v, now(), projectId, id);
     }
@@ -526,7 +552,8 @@ export class Store {
     return this.patchTask(projectId, id, { status: 'in_progress', assignee: agent });
   }
 
-  submitForReview(projectId: string, agent: string, id: string, summary: string, files: string[] = []): Task {
+  /** `versions`: artifact versions the runner registered for the submitted files (production). */
+  submitForReview(projectId: string, agent: string, id: string, summary: string, files: string[] = [], versions: ArtifactRef[] = []): Task {
     const p = this.getProject(projectId);
     const t = this.getTask(projectId, id);
     if (t.assignee !== agent) throw new HubError('only the assignee can submit this task');
@@ -540,7 +567,12 @@ export class Store {
     if (p.kind === 'production' && !deliverables.length) {
       throw new HubError('production project: pass "files" — the files you created or changed, relative to the working directory');
     }
-    const task = this.patchTask(projectId, id, { status: 'review', summary, deliverables: JSON.stringify(deliverables) });
+    const task = this.patchTask(projectId, id, {
+      status: 'review',
+      summary,
+      deliverables: JSON.stringify(deliverables),
+      artifact_versions: JSON.stringify(versions),
+    });
     const reviewer = t.createdBy !== HUMAN ? t.createdBy : this.architectOf(projectId).name;
     const where = p.kind === 'production' ? `Files:\n${deliverables.map((d) => `- ${d}`).join('\n')}` : `Branch: ${agentBranch(agent)}${deliverables.length ? `\nFiles:\n${deliverables.map((d) => `- ${d}`).join('\n')}` : ''}`;
     this.postMessage(projectId, agent, reviewer, `Task "${t.title}" (${id}) is ready for review.\n${where}\n\n${summary}`, id);
@@ -563,11 +595,12 @@ export class Store {
             reviewer,
             id,
             `Accept result of "${t.title}"`,
-            `Reviewer notes:\n${notes}\n\nFiles:\n${t.deliverables.map((d) => `- ${d}`).join('\n') || '(none)'}\n\nExecutor summary:\n${t.summary}`,
+            `Reviewer notes:\n${notes}\n\nFiles:\n${fmtDeliverables(t)}\n\nExecutor summary:\n${t.summary}`,
+            t.artifactVersions,
           );
           return task;
         }
-        return this.acceptTask(projectId, id);
+        return this.acceptTask(projectId, id, false);
       }
       if (needsHuman) {
         this.createApproval(projectId, 'merge', reviewer, id, `Merge "${t.title}" into ${p.baseBranch}`, `Reviewer notes:\n${notes}\n\nExecutor summary:\n${t.summary}`);
@@ -594,12 +627,17 @@ export class Store {
     return task;
   }
 
-  /** Production projects: finish an approved task without any git step. */
-  private acceptTask(projectId: string, taskId: string): Task {
+  /**
+   * Production projects: finish an approved task without any git step.
+   * `wakeArchitect` is false when the architect accepted it itself during its own turn (auto/bypass) —
+   * it already knows and continues planning in that turn; waking it again only duplicated its report.
+   * It is true when the human accepted the result, which the architect has not seen yet.
+   */
+  private acceptTask(projectId: string, taskId: string, wakeArchitect: boolean): Task {
     const t = this.getTask(projectId, taskId);
     const task = this.patchTask(projectId, taskId, { status: 'done' });
     this.postMessage(projectId, SYSTEM, null, `Task "${t.title}" accepted.${t.deliverables.length ? `\nFiles: ${t.deliverables.join(', ')}` : ''}`, taskId, false);
-    this.wake(projectId, this.architectOf(projectId).name, `task accepted: ${t.title} — plan next step`);
+    if (wakeArchitect) this.wake(projectId, this.architectOf(projectId).name, `task accepted: ${t.title} — plan next step`);
     return task;
   }
 
@@ -626,14 +664,22 @@ export class Store {
 
   // --------------------------------------------------------------- approvals
 
-  createApproval(projectId: string, kind: ApprovalKind, requestedBy: string, taskId: string | null, title: string, details: string): Approval {
+  createApproval(
+    projectId: string,
+    kind: ApprovalKind,
+    requestedBy: string,
+    taskId: string | null,
+    title: string,
+    details: string,
+    artifactVersions: ArtifactRef[] = [],
+  ): Approval {
     const id = shortId('ap');
     this.db
       .prepare(
-        `INSERT INTO approvals (id, project_id, kind, requested_by, task_id, title, details, status, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+        `INSERT INTO approvals (id, project_id, kind, requested_by, task_id, title, details, status, artifact_versions, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
       )
-      .run(id, projectId, kind, requestedBy, taskId, title, details, now());
+      .run(id, projectId, kind, requestedBy, taskId, title, details, JSON.stringify(artifactVersions), now());
     const approval = this.getApproval(id);
     this.emit({ type: 'approval.updated', projectId, approval });
     return approval;
@@ -669,7 +715,7 @@ export class Store {
       case 'merge':
         if (!task) break;
         if (ok) {
-          if (this.getProject(pid).kind === 'production') this.acceptTask(pid, task.id);
+          if (this.getProject(pid).kind === 'production') this.acceptTask(pid, task.id, true);
           else this.requestMerge(pid, task);
         } else {
           const what = this.getProject(pid).kind === 'production' ? 'The result' : 'Merge';

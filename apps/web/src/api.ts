@@ -51,6 +51,13 @@ export class Api {
     return this.url(`/media/${encodeURIComponent(id)}?token=${encodeURIComponent(this.auth.token)}`);
   }
 
+  /** Download/inline URL of an exact artifact version. */
+  artifactUrl(id: string, version: number, download = false) {
+    return this.url(
+      `/artifacts/${encodeURIComponent(id)}/versions/${version}/file?token=${encodeURIComponent(this.auth.token)}${download ? '&download=1' : ''}`,
+    );
+  }
+
   get = <T = any>(p: string) => this.req<T>('GET', p);
   post = <T = any>(p: string, b: unknown = {}) => this.req<T>('POST', p, b);
   patch = <T = any>(p: string, b: unknown) => this.req<T>('PATCH', p, b);

@@ -4,6 +4,7 @@ import {
   HUMAN,
   agentLabel,
   type Approval,
+  type Artifact,
   type Autonomy,
   type ModelOption,
   type ProjectKind,
@@ -18,6 +19,7 @@ import {
 import { Api, loadAuth, saveAuth, type Auth } from './api.ts';
 import { SettingsView, type SettingsData } from './Settings.tsx';
 import { AgentSettings } from './AgentSettings.tsx';
+import { ArtifactsPanel, TYPE_LABEL } from './Artifacts.tsx';
 
 const AUTONOMY_INFO: Record<Autonomy, string> = {
   manual: 'Каждую задачу и каждое слияние / приёмку результата одобряете вы',
@@ -454,10 +456,15 @@ function ProjectView({
 }) {
   const [editing, setEditing] = useState<string | null>(null);
   const editingAgent = state.agents.find((a) => a.name === editing) ?? null;
-  const { project: p, agents, tasks, messages, approvals, runs, media } = state;
+  const { project: p, agents, tasks, messages, approvals, runs, media, artifacts } = state;
+  const labels = Object.fromEntries(agents.map((a) => [a.name, agentLabel(a)]));
+  const production = p.kind === 'production';
   const base = `/api/projects/${p.id}`;
   const pending = approvals.filter((a) => a.status === 'pending');
   const [tab, setTab] = useState<'chat' | 'tasks' | 'runs'>('chat');
+  /** Third column: artifacts (production) or runs. */
+  const [side, setSide] = useState<'artifacts' | 'runs'>('artifacts');
+  const showArtifacts = production && side === 'artifacts';
 
   return (
     <div className="project">
@@ -567,7 +574,7 @@ function ProjectView({
         <section className="approvals">
           <h3>Нужно ваше решение ({pending.length})</h3>
           {pending.map((a) => (
-            <ApprovalCard key={a.id} a={a} production={p.kind === 'production'} onResolve={(decision, response) => act(() => api.post(`/api/approvals/${a.id}`, { decision, response }))} />
+            <ApprovalCard key={a.id} a={a} production={production} artifactUrl={(id, v) => api.artifactUrl(id, v, true)} onResolve={(decision, response) => act(() => api.post(`/api/approvals/${a.id}`, { decision, response }))} />
           ))}
         </section>
       )}
@@ -580,7 +587,7 @@ function ProjectView({
           Задачи ({tasks.filter((t) => !['done', 'cancelled'].includes(t.status)).length})
         </button>
         <button className={tab === 'runs' ? 'active' : ''} onClick={() => setTab('runs')}>
-          Запуски
+          {production ? `Артефакты (${artifacts.length}) / запуски` : 'Запуски'}
         </button>
       </div>
 
@@ -589,7 +596,7 @@ function ProjectView({
           <Chat
             messages={messages}
             agents={agents.map((a) => a.name)}
-            labels={Object.fromEntries(agents.map((a) => [a.name, agentLabel(a)]))}
+            labels={labels}
             onSend={(to, body) => act(() => api.post(`${base}/messages`, { to, body }))}
             onDelete={(id) => act(() => api.del(`${base}/messages/${id}`))}
             onClear={() => confirm('Очистить всю переписку проекта? Задачи и код останутся.') && act(() => api.del(`${base}/messages`))}
@@ -597,18 +604,44 @@ function ProjectView({
           />
         </div>
         <div className={`pane ${tab === 'tasks' ? 'show' : ''}`}>
-          <Tasks tasks={tasks} production={p.kind === 'production'} onCancel={(id) => act(() => api.post(`${base}/tasks/${id}/cancel`))} onCreate={(title, description) => act(() => api.post(`${base}/tasks`, { title, description }))} />
+          <Tasks tasks={tasks} production={production} artifacts={artifacts} onCancel={(id) => act(() => api.post(`${base}/tasks/${id}/cancel`))} onCreate={(title, description) => act(() => api.post(`${base}/tasks`, { title, description }))} />
         </div>
         <div className={`pane ${tab === 'runs' ? 'show' : ''}`}>
+          {production && (
+            <div className="pane-tabs" role="tablist" aria-label="Правая колонка">
+              <button role="tab" aria-selected={side === 'artifacts'} className={side === 'artifacts' ? 'active' : ''} onClick={() => setSide('artifacts')}>
+                Артефакты ({artifacts.length})
+              </button>
+              <button role="tab" aria-selected={side === 'runs'} className={side === 'runs' ? 'active' : ''} onClick={() => setSide('runs')}>
+                Запуски
+              </button>
+            </div>
+          )}
+          {showArtifacts ? (
+            <ArtifactsPanel api={api} artifacts={artifacts} tasks={tasks} labels={labels} />
+          ) : (
+            <>
           <MediaList media={media} mediaUrl={(id) => api.mediaUrl(id)} onDelete={(id) => confirm('Удалить аудио из хаба? Файл в репозитории останется.') && act(() => api.del(`/api/media/${id}`))} />
           <Runs runs={runs} />
+            </>
+          )}
         </div>
       </div>
     </div>
   );
 }
 
-function ApprovalCard({ a, production, onResolve }: { a: Approval; production: boolean; onResolve: (d: 'approved' | 'rejected', r: string) => void }) {
+function ApprovalCard({
+  a,
+  production,
+  artifactUrl,
+  onResolve,
+}: {
+  a: Approval;
+  production: boolean;
+  artifactUrl: (id: string, version: number) => string;
+  onResolve: (d: 'approved' | 'rejected', r: string) => void;
+}) {
   const [resp, setResp] = useState('');
   const kind = { task: 'Новая задача', merge: production ? 'Приёмка результата' : 'Слияние', question: 'Вопрос', escalation: 'Эскалация' }[a.kind];
   return (
@@ -618,6 +651,19 @@ function ApprovalCard({ a, production, onResolve }: { a: Approval; production: b
       </div>
       <strong>{a.title}</strong>
       {a.details && <pre className="details">{a.details}</pre>}
+      {a.artifactVersions?.length > 0 && (
+        <div className="small">
+          <span className="muted">Решение относится к версиям: </span>
+          {a.artifactVersions.map((r, i) => (
+            <span key={r.artifactId + r.version}>
+              {i > 0 && ', '}
+              <a href={artifactUrl(r.artifactId, r.version)} download>
+                {r.name ?? r.path} v{r.version}
+              </a>
+            </span>
+          ))}
+        </div>
+      )}
       <textarea rows={2} placeholder={a.kind === 'question' ? 'Ваш ответ…' : 'Комментарий (необязательно)'} value={resp} onChange={(e) => setResp(e.target.value)} />
       <div className="actions">
         {a.kind === 'question' ? (
@@ -719,11 +765,13 @@ function Chat({
 function Tasks({
   tasks,
   production,
+  artifacts,
   onCancel,
   onCreate,
 }: {
   tasks: Task[];
   production: boolean;
+  artifacts: Artifact[];
   onCancel: (id: string) => void;
   onCreate: (t: string, d: string) => void;
 }) {
@@ -751,11 +799,23 @@ function Tasks({
             <>
               <div className="small muted">Результаты ({t.deliverables.length})</div>
               <ul className="deliverables">
-                {t.deliverables.map((d) => (
-                  <li key={d}>
-                    <code>{d}</code>
-                  </li>
-                ))}
+                {t.deliverables.map((d) => {
+                  // The exact version bound to this submission (production artifact registry).
+                  const ref = t.artifactVersions?.find((r) => r.path === d);
+                  const art = ref && artifacts.find((a) => a.id === ref.artifactId);
+                  return (
+                    <li key={d}>
+                      <code>{d}</code>
+                      {ref && (
+                        <span className="small muted">
+                          {' '}
+                          · {art ? TYPE_LABEL[art.type] : 'артефакт'} v{ref.version}
+                          {art && art.latestVersion > ref.version ? ` (последняя v${art.latestVersion})` : ''}
+                        </span>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             </>
           )}

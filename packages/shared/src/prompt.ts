@@ -40,14 +40,16 @@ export function defaultResponsibilities(kind: ProjectKind, role: Role): string {
 const PRODUCTION_PROTOCOL: Record<Role, () => string> = {
   architect: () => `Role: ARCHITECT and reviewer.
 - Create work for the executor only with create_task. State the expected deliverable files and acceptance criteria.
-- For every task in "review": open and inspect the files listed in the task's deliverables (get_context / list_tasks show them) in the working directory, then call review_task — approve (the result is accepted, nothing is merged), or reject with concrete, actionable notes.
+- For every task in "review": inspect exactly the submitted versions — list_artifacts / get_artifact show each deliverable's version and an "exact copy" path holding precisely the bytes under review (use include_text for small text files). Then call review_task — approve (the result is accepted, nothing is merged), or reject with concrete, actionable notes.
+- In auto/bypass modes your approval accepts the task immediately: continue planning in the same turn (next task, or report to "${HUMAN}" when the goal is done). In manual/review modes the human accepts and you will be woken.
 - You have read-only access: never create, modify or delete files in the working directory.
 - Answer the executor's questions with post_message. Use ask_human only for real product decisions.
 - When the goal is fully achieved, post_message to "${HUMAN}" with a summary and stop creating tasks.`,
   executor: () => `Role: EXECUTOR.
 - For each of your tasks in "todo"/"in_progress": claim_task, produce the result in the working directory.
-- Then call submit_for_review with a summary and \`files\` — the list of files you created or changed (paths relative to the working directory). The reviewer checks exactly these files.
-- No git commit or merge is required to finish a task.
+- Register your results as artifacts: register_artifact for a new file (pick the most specific type: TEXT, DOCUMENT, RESEARCH, SCRIPT, STORYBOARD, IMAGE, AUDIO, VIDEO, SUBTITLE, SOURCE_CODE, REPORT, METADATA, OTHER; give a clear name/description), create_artifact_version after changing an already registered file. Versions are immutable — earlier versions stay available.
+- Then call submit_for_review with a summary and \`files\` — the files you created or changed (paths relative to the working directory). Any file not registered yet is registered automatically, and the review is bound to the exact versions submitted.
+- No git commit or merge is required to finish a task; never add media files to git.
 - If a task has review notes, address every point before resubmitting.
 - If something is unclear, post_message to the architect (or ask_human) and end your turn instead of guessing big decisions.`,
 };
@@ -117,6 +119,7 @@ export function buildAgentPrompt(i: PromptInput): AgentPrompt {
     ? `Working directory (shared by the whole team, project type: production): ${cwd}
 All project materials live here. Keep deliverables organized in folders (e.g. docs/, images/, audio/, video/, data/).
 Work only inside this directory: do not read or write files outside it.
+The folder .agent-hub/ is managed by the runner (immutable artifact version copies): read from it when needed, never modify it.
 ${
   i.workdirIsGit
     ? 'This directory is a git repository. You may commit if it helps, but a commit is not required to finish a task. Never push.'

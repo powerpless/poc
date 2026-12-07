@@ -2,7 +2,7 @@
 //   npx tsx scripts/production-flow.ts          no LLM
 //   npx tsx scripts/production-flow.ts --live   + real architect (codex) and executor (claude) finish a production task
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join, parse } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -158,6 +158,12 @@ try {
   let st = await api('GET', P);
   const t1 = st.tasks[0];
   await tool(claude.token, 'claim_task', { taskId: t1.id });
+  // The runner verifies deliverables exist in the workdir (artifact registration).
+  mkdirSync(join(workdir, 'docs'), { recursive: true });
+  mkdirSync(join(workdir, 'images'), { recursive: true });
+  writeFileSync(join(workdir, 'docs', 'brief.md'), '# brief');
+  writeFileSync(join(workdir, 'docs', 'faq.md'), '# faq');
+  writeFileSync(join(workdir, 'images', 'cover.png'), Buffer.from([137, 80, 78, 71]));
   const noFiles = await tool(claude.token, 'submit_for_review', { taskId: t1.id, summary: 'done' });
   assert(noFiles.isError && noFiles.text.includes('files'), 'production submit requires files');
   const escape = await tool(claude.token, 'submit_for_review', { taskId: t1.id, summary: 'done', files: ['../secret.txt'] });

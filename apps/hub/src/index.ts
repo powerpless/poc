@@ -4,12 +4,16 @@ import fastifyStatic from '@fastify/static';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { createReadStream, createWriteStream } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { pipeline } from 'node:stream/promises';
+import { RunnerRpc } from './runner-rpc.ts';
 import { ElevenLabs, ElevenLabsError } from '@agent-hub/shared/elevenlabs';
 import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { AUTONOMY_LEVELS, HUMAN, REPO_URL_RE, audioFormatInfo, type HubEvent } from '@agent-hub/shared';
+import { ARTIFACT_TYPES, AUTONOMY_LEVELS, HUMAN, REPO_URL_RE, audioFormatInfo, type HubEvent } from '@agent-hub/shared';
 import { buildAgentPrompt } from '@agent-hub/shared/prompt';
 import { openDb } from './db.ts';
 import { HubError, Store } from './store.ts';
@@ -25,6 +29,9 @@ if (!ADMIN_TOKEN || ADMIN_TOKEN === 'change-me') {
   console.warn('[hub] WARNING: HUB_ADMIN_TOKEN is not set to a real secret. Do NOT expose this hub publicly.');
 }
 
+const ARTIFACT_DIR = resolve(process.env.HUB_ARTIFACT_DIR ?? join(dirname(DB_PATH), 'artifacts'));
+/** Versions larger than this stay on the runner only (metadata is still registered). */
+const ARTIFACT_MAX_BYTES = Number(process.env.HUB_ARTIFACT_MAX_MB ?? 2048) * 1024 * 1024;
 const MEDIA_DIR = resolve(process.env.HUB_MEDIA_DIR ?? join(dirname(DB_PATH), 'media'));
 const db = openDb(DB_PATH);
 // Anything that was mid-run when the hub stopped is retried by the next runner.
@@ -34,6 +41,8 @@ const store = new Store(db);
 const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, bodyLimit: 5 * 1024 * 1024 });
 await app.register(websocket);
 // Accept an empty JSON body (e.g. DELETE/POST without payload from generic clients).
+// Binary uploads (artifact blobs) are streamed, never buffered.
+app.addContentTypeParser('application/octet-stream', (_req, payload, done) => done(null, payload));
 app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body, done) => {
   const text = String(body);
   if (!text.trim()) return done(null, undefined);
@@ -72,7 +81,9 @@ app.setErrorHandler((err, _req, reply) => {
 // --------------------------------------------------------------- live events
 
 const sockets = new Set<{ send: (s: string) => void }>();
-const runnerSockets = new Set<unknown>();
+const runnerSockets = new Set<{ send: (s: string) => void }>();
+const runnerRpc = new RunnerRpc(runnerSockets);
+const SHA_RE = /^[a-f0-9]{64}$/;
 store.on((e: HubEvent) => {
   const payload = JSON.stringify(e);
   for (const s of sockets) s.send(payload);
@@ -91,7 +102,10 @@ app.get('/ws', { websocket: true }, (socket, req) => {
   socket.on('close', () => {
     clearInterval(ping);
     sockets.delete(socket);
-    if (isRunner && runnerSockets.delete(socket) && runnerSockets.size === 0) store.setRunnerStatus({ online: false });
+    if (isRunner && runnerSockets.delete(socket) && runnerSockets.size === 0) {
+      store.setRunnerStatus({ online: false });
+      runnerRpc.failAll('runner отключился');
+    }
   });
 });
 
@@ -155,7 +169,10 @@ app.register(async (api) => {
   api.delete('/projects/:id', async (req) => {
     const id = (req.params as any).id as string;
     store.deleteProject(id);
-    if (/^p_[a-z0-9]+$/.test(id)) await rm(join(MEDIA_DIR, id), { recursive: true, force: true });
+    if (/^p_[a-z0-9]+$/.test(id)) {
+      await rm(join(MEDIA_DIR, id), { recursive: true, force: true });
+      await rm(join(ARTIFACT_DIR, id), { recursive: true, force: true });
+    }
     return { ok: true };
   });
 
@@ -335,7 +352,71 @@ app.register(async (api) => {
     return { ok: true };
   });
 
+  // ---- artifacts
+  api.get('/projects/:id/artifacts', async (req) => {
+    const q = z.object({ type: z.enum(ARTIFACT_TYPES).optional(), taskId: z.string().optional() }).parse(req.query ?? {});
+    store.getProject((req.params as any).id);
+    return store.artifacts.list((req.params as any).id, q);
+  });
+
   api.get('/runner/settings', async () => store.getSettingsRaw());
+
+  // Runner → hub: answer to an artifact.ingest request.
+  api.post('/runner/requests/:id', async (req) => {
+    const b = z
+      .object({
+        ok: z.boolean(),
+        error: z.string().optional(),
+        result: z
+          .object({ path: z.string(), snapshotPath: z.string(), mime: z.string(), size: z.number().int().min(0), sha256: z.string().regex(SHA_RE), storedOnHub: z.boolean() })
+          .optional(),
+      })
+      .parse(req.body);
+    runnerRpc.settle((req.params as any).id, b.ok && b.result ? { ok: true, result: b.result } : { ok: false, error: b.error ?? 'runner error' });
+    return { ok: true };
+  });
+
+  // Runner → hub: blob store (content-addressed by sha256, per project).
+  const blobPath = (req: FastifyRequest) => {
+    const p = z.object({ pid: z.string().regex(/^p_[a-z0-9]+$/), sha: z.string().regex(SHA_RE) }).parse(req.params);
+    store.getProject(p.pid);
+    return { ...p, file: join(ARTIFACT_DIR, p.pid, p.sha) };
+  };
+  api.get('/runner/blobs/:pid/:sha', async (req) => {
+    const { file } = blobPath(req);
+    return { exists: existsSync(file), maxBytes: ARTIFACT_MAX_BYTES };
+  });
+  api.put('/runner/blobs/:pid/:sha', async (req, reply) => {
+    const { file, sha, pid } = blobPath(req);
+    if (existsSync(file)) return { ok: true, existed: true };
+    const body = req.body as NodeJS.ReadableStream;
+    if (!body || typeof (body as any).pipe !== 'function') throw new HubError('expected application/octet-stream body');
+    await mkdir(join(ARTIFACT_DIR, pid), { recursive: true });
+    const tmp = `${file}.${process.pid}.${Date.now()}.part`;
+    const hash = createHash('sha256');
+    let size = 0;
+    try {
+      await pipeline(
+        body as any,
+        async function* (source: AsyncIterable<Buffer>) {
+          for await (const chunk of source) {
+            size += chunk.length;
+            if (size > ARTIFACT_MAX_BYTES) throw new HubError('file is larger than the hub limit (HUB_ARTIFACT_MAX_MB)', 413);
+            hash.update(chunk);
+            yield chunk;
+          }
+        },
+        createWriteStream(tmp),
+      );
+      const got = hash.digest('hex');
+      if (got !== sha) throw new HubError(`sha256 mismatch: expected ${sha}, got ${got}`, 422);
+      await rename(tmp, file);
+    } catch (e) {
+      await rm(tmp, { force: true });
+      throw e;
+    }
+    return reply.code(201).send({ ok: true, size });
+  });
   api.post(
     '/runner/media',
     { bodyLimit: 60 * 1024 * 1024 },
@@ -401,6 +482,27 @@ app.register(async (api) => {
   });
 }, { prefix: '/api' });
 
+// Artifact version download. ?token= because <a href> cannot send headers; ?download=1 forces "save as".
+app.get('/artifacts/:id/versions/:version/file', async (req, reply) => {
+  if (!ADMIN_TOKEN || !safeEq(bearer(req), ADMIN_TOKEN)) return reply.code(401).send({ error: 'unauthorized' });
+  const p = z.object({ id: z.string(), version: z.coerce.number().int().min(1) }).parse(req.params);
+  const v = store.artifacts.getVersion(p.id, p.version);
+  if (!v.storedOnHub) return reply.code(404).send({ error: 'эта версия хранится только на runner’е (больше лимита хаба)' });
+  const file = join(ARTIFACT_DIR, v.projectId, v.sha256);
+  if (!existsSync(file)) return reply.code(404).send({ error: 'file missing on the hub' });
+  const name = v.path.split('/').pop() || `${p.id}-v${p.version}`;
+  const ascii = name.replace(/[^w.-]/g, '_');
+  const dl = (req.query as Record<string, string>).download === '1';
+  return reply
+    .header('content-type', v.mime)
+    .header('content-length', String(v.size))
+    .header('cache-control', 'private, max-age=31536000, immutable')
+    .header('x-content-type-options', 'nosniff')
+    .header('content-security-policy', "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox")
+    .header('content-disposition', `${dl ? 'attachment' : 'inline'}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`)
+    .send(createReadStream(file));
+});
+
 // Audio files: <audio src> cannot send headers, so the admin token may come as ?token=.
 app.get('/media/:id', async (req, reply) => {
   if (!ADMIN_TOKEN || !safeEq(bearer(req), ADMIN_TOKEN)) return reply.code(401).send({ error: 'unauthorized' });
@@ -421,7 +523,15 @@ app.get('/media/:id', async (req, reply) => {
 app.post('/mcp', async (req, reply) => {
   const agent = store.agentByToken(bearer(req));
   if (!agent) return reply.code(401).send({ jsonrpc: '2.0', error: { code: -32001, message: 'invalid agent token' }, id: null });
-  const server = buildMcpServer(store, agent);
+  const server = buildMcpServer(store, agent, {
+    ingest: (projectId, path) => runnerRpc.ingest(projectId, path),
+    readBlobText: async (projectId, sha256, max) => {
+      const file = join(ARTIFACT_DIR, projectId, sha256);
+      if (!existsSync(file)) return null;
+      const buf = await readFile(file);
+      return buf.length > max ? null : buf.toString('utf8');
+    },
+  });
   const transport = new StreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
   reply.hijack();
   reply.raw.on('close', () => {
