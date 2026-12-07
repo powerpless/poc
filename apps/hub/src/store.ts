@@ -1,9 +1,12 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  DEFAULT_ELEVENLABS_SETTINGS,
   DEFAULT_GIT_SETTINGS,
   DEFAULT_PROVIDER_SETTINGS,
+  type ElevenLabsSettings,
   type GitSettings,
+  type Media,
   HUMAN,
   SYSTEM,
   type ProviderAction,
@@ -86,6 +89,20 @@ const toMessage = (r: Row): Message => ({
   to: r.recipient,
   body: r.body,
   taskId: r.task_id,
+  mediaId: r.media_id ?? null,
+  createdAt: r.created_at,
+});
+const toMedia = (r: Row): Media => ({
+  id: r.id,
+  projectId: r.project_id,
+  agent: r.agent,
+  kind: r.kind,
+  path: r.path,
+  prompt: r.prompt,
+  voice: r.voice,
+  mime: r.mime,
+  bytes: r.bytes,
+  chars: r.chars,
   createdAt: r.created_at,
 });
 const toApproval = (r: Row): Approval => ({
@@ -247,6 +264,7 @@ export class Store {
       messages: this.listMessages(id, 500),
       approvals: this.db.prepare('SELECT * FROM approvals WHERE project_id = ? ORDER BY created_at DESC LIMIT 100').all(id).map(toApproval),
       runs: this.db.prepare('SELECT * FROM runs WHERE project_id = ? ORDER BY started_at DESC LIMIT 30').all(id).map(toRun),
+      media: this.listMedia(id),
     };
   }
 
@@ -317,11 +335,19 @@ export class Store {
       .map(toMessage);
   }
 
-  postMessage(projectId: string, from: string, to: string | null, body: string, taskId: string | null = null, wake = true): Message {
+  postMessage(
+    projectId: string,
+    from: string,
+    to: string | null,
+    body: string,
+    taskId: string | null = null,
+    wake = true,
+    mediaId: string | null = null,
+  ): Message {
     if (to && to !== HUMAN) this.getAgent(projectId, to); // validate recipient
     const r = this.db
-      .prepare('INSERT INTO messages (project_id, sender, recipient, body, task_id, created_at) VALUES (?, ?, ?, ?, ?, ?) RETURNING *')
-      .get(projectId, from, to, body, taskId, now())!;
+      .prepare('INSERT INTO messages (project_id, sender, recipient, body, task_id, media_id, created_at) VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *')
+      .get(projectId, from, to, body, taskId, mediaId, now())!;
     const message = toMessage(r);
     this.emit({ type: 'message.created', projectId, message });
     if (wake && from !== SYSTEM) {
@@ -562,7 +588,69 @@ export class Store {
       providers[p] = { ...DEFAULT_PROVIDER_SETTINGS, ...(r ? JSON.parse(String(r.value)) : {}) };
     }
     const g = this.db.prepare('SELECT value FROM settings WHERE key = ?').get('git');
-    return { providers, git: { ...DEFAULT_GIT_SETTINGS, ...(g ? JSON.parse(String(g.value)) : {}) } };
+    const el = this.db.prepare('SELECT value FROM settings WHERE key = ?').get('elevenlabs');
+    return {
+      providers,
+      git: { ...DEFAULT_GIT_SETTINGS, ...(g ? JSON.parse(String(g.value)) : {}) },
+      elevenlabs: { ...DEFAULT_ELEVENLABS_SETTINGS, ...(el ? JSON.parse(String(el.value)) : {}) },
+    };
+  }
+
+  updateElevenLabsSettings(patch: Partial<ElevenLabsSettings>): Settings {
+    const next: ElevenLabsSettings = { ...this.getSettingsRaw().elevenlabs };
+    for (const k of ['enabled', 'baseUrl', 'voiceId', 'voiceName', 'modelId', 'outputFormat', 'maxCharsPerRequest'] as const) {
+      if (patch[k] !== undefined) (next as any)[k] = patch[k];
+    }
+    if (patch.apiKey === '') delete next.apiKey;
+    else if (patch.apiKey !== undefined) next.apiKey = patch.apiKey;
+    delete next.hasApiKey;
+    this.db
+      .prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run('elevenlabs', JSON.stringify(next));
+    const settings = this.getSettings();
+    this.emit({ type: 'settings.updated', settings });
+    return settings;
+  }
+
+  // ------------------------------------------------------------------- media
+
+  listMedia(projectId: string): Media[] {
+    return this.db.prepare('SELECT * FROM media WHERE project_id = ? ORDER BY created_at DESC LIMIT 200').all(projectId).map(toMedia);
+  }
+
+  /** Returns the media row plus the on-disk file name (relative to the media dir). */
+  getMediaFile(id: string): { media: Media; file: string } {
+    const r = this.db.prepare('SELECT * FROM media WHERE id = ?').get(id);
+    if (!r) throw new HubError('media not found', 404);
+    return { media: toMedia(r), file: String(r.file) };
+  }
+
+  newMediaId() {
+    return shortId('m');
+  }
+
+  /** Register an already-written media file and announce it in the chat. */
+  addMedia(id: string, m: Omit<Media, 'id' | 'createdAt'>, fileName: string, note: string): Media {
+    this.getProject(m.projectId);
+    this.db
+      .prepare(
+        `INSERT INTO media (id, project_id, agent, kind, path, prompt, voice, mime, bytes, chars, file, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(id, m.projectId, m.agent, m.kind, m.path, m.prompt, m.voice, m.mime, m.bytes, m.chars, fileName, now());
+    const media = toMedia(this.db.prepare('SELECT * FROM media WHERE id = ?').get(id)!);
+    this.emit({ type: 'media.created', projectId: m.projectId, media });
+    // Show it in the chat with a player; no wake-up — it is informational.
+    this.postMessage(m.projectId, m.agent, HUMAN, note, null, false, id);
+    return media;
+  }
+
+  deleteMedia(id: string): string {
+    const { media, file } = this.getMediaFile(id);
+    this.db.prepare('DELETE FROM media WHERE id = ?').run(id);
+    this.db.prepare('UPDATE messages SET media_id = NULL WHERE media_id = ?').run(id);
+    this.emit({ type: 'messages.deleted', projectId: media.projectId, ids: [] });
+    return file;
   }
 
   /** Settings safe to show in the UI: secrets replaced by has* flags. */
@@ -574,7 +662,8 @@ export class Store {
       providers[p] = { ...rest, hasApiKey: !!apiKey, hasOauthToken: !!oauthToken };
     }
     const { token, ...git } = raw.git;
-    return { providers, git: { ...git, hasToken: !!token } };
+    const { apiKey: elKey, ...elevenlabs } = raw.elevenlabs;
+    return { providers, git: { ...git, hasToken: !!token }, elevenlabs: { ...elevenlabs, hasApiKey: !!elKey } };
   }
 
   /** Secrets: undefined = keep, '' = clear, value = replace. */

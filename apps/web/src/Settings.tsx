@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
-import type { AuthMode, GitSettings, Provider, ProviderSettings, ProviderStatus, RunnerStatus, Settings } from '@agent-hub/shared';
+import { ELEVENLABS_FORMATS } from '@agent-hub/shared';
+import type { AuthMode, ElevenLabsSettings, GitSettings, Provider, ProviderSettings, ProviderStatus, RunnerStatus, Settings } from '@agent-hub/shared';
 import type { Api } from './api.ts';
 
 export interface SettingsData {
@@ -54,6 +55,7 @@ export function SettingsView({ api, data, reload }: { api: Api; data: SettingsDa
           <ProviderCard key={p} api={api} provider={p} settings={data.settings.providers[p]} status={r.providers[p]} online={r.online} onSaved={reload} />
         ))}
       </div>
+      <ElevenLabsCard api={api} el={data.settings.elevenlabs} onSaved={reload} />
       <GitCard api={api} git={data.settings.git} onSaved={reload} />
       <p className="muted small">
         Ключи и токены хранятся на хабе и отдаются только runner’у; в интерфейс они не возвращаются. Используйте только официальные CLI —
@@ -262,6 +264,203 @@ function ProviderCard({
         </button>
         <button type="button" disabled={!online || activity?.running} onClick={() => command('test')}>
           Проверить подключение
+        </button>
+        <button type="button" className="primary" disabled={!dirty || busy} onClick={() => save()}>
+          Сохранить
+        </button>
+      </div>
+    </div>
+  );
+}
+
+interface VoiceInfo {
+  voiceId: string;
+  name: string;
+  category: string;
+  labels: Record<string, string>;
+  previewUrl: string | null;
+}
+
+const EL_MODELS = ['eleven_multilingual_v2', 'eleven_v3', 'eleven_flash_v2_5', 'eleven_turbo_v2_5'];
+
+function ElevenLabsCard({ api, el, onSaved }: { api: Api; el: ElevenLabsSettings; onSaved: () => void }) {
+  const [form, setForm] = useState(el);
+  const [key, setKey] = useState('');
+  const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const [voices, setVoices] = useState<VoiceInfo[] | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    setForm(el);
+  }, [el]);
+
+  const fields = ['enabled', 'baseUrl', 'voiceId', 'voiceName', 'modelId', 'outputFormat', 'maxCharsPerRequest'] as const;
+  const dirty = key !== '' || fields.some((k) => form[k] !== el[k]);
+
+  const save = async (extra: Partial<ElevenLabsSettings> = {}) => {
+    setMsg(null);
+    try {
+      await api.req('PUT', '/api/settings/elevenlabs', {
+        enabled: form.enabled,
+        baseUrl: form.baseUrl.trim(),
+        voiceId: form.voiceId.trim(),
+        voiceName: form.voiceName,
+        modelId: form.modelId.trim(),
+        outputFormat: form.outputFormat,
+        maxCharsPerRequest: form.maxCharsPerRequest,
+        ...(key ? { apiKey: key.trim() } : {}),
+        ...extra,
+      });
+      setKey('');
+      setMsg({ ok: true, text: 'Сохранено' });
+      onSaved();
+      return true;
+    } catch (e) {
+      setMsg({ ok: false, text: (e as Error).message });
+      return false;
+    }
+  };
+
+  const test = async () => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      if (dirty && !(await save())) return;
+      const r = await api.post<{ subscription: { tier: string; characterCount: number; characterLimit: number; resetAt: string | null } | null; voices?: number }>(
+        '/api/settings/elevenlabs/test',
+      );
+      const s = r.subscription;
+      setMsg({
+        ok: true,
+        text: s
+          ? `Ключ работает · тариф ${s.tier} · использовано ${s.characterCount.toLocaleString()} из ${s.characterLimit.toLocaleString()} символов${s.resetAt ? ` · сброс ${new Date(s.resetAt).toLocaleDateString()}` : ''}`
+          : `Ключ работает (голосов: ${r.voices}); у ключа нет доступа к данным подписки`,
+      });
+    } catch (e) {
+      setMsg({ ok: false, text: (e as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const loadVoices = async () => {
+    setBusy(true);
+    setMsg(null);
+    try {
+      if (dirty && !(await save())) return;
+      setVoices(await api.get<VoiceInfo[]>('/api/elevenlabs/voices'));
+    } catch (e) {
+      setMsg({ ok: false, text: (e as Error).message });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const selected = voices?.find((v) => v.voiceId === form.voiceId);
+  const ready = el.enabled && el.hasApiKey && !!el.voiceId;
+
+  return (
+    <div className="card git-card">
+      <div className="prov-head">
+        <div>
+          <h3>ElevenLabs — озвучка и звуки</h3>
+          <span className={`conn ${ready ? 'ok' : el.enabled ? 'bad' : 'off'}`}>
+            {ready ? 'подключено' : !el.enabled ? 'отключено' : !el.hasApiKey ? 'нет ключа' : 'не выбран голос'}
+          </span>
+        </div>
+        <label className="switch">
+          <input type="checkbox" checked={form.enabled} onChange={(e) => setForm({ ...form, enabled: e.target.checked })} />
+          включено
+        </label>
+      </div>
+      <div className="muted small">
+        Исполнитель получает инструменты: озвучить текст в аудиофайл, сгенерировать звуковой эффект, посмотреть список голосов. Файлы сохраняются в
+        репозиторий и коммитятся вместе с кодом, а в чате проекта появляется плеер.
+      </div>
+      <div className="row">
+        <label>
+          API-ключ
+          <input
+            type="password"
+            value={key}
+            onChange={(e) => setKey(e.target.value)}
+            placeholder={el.hasApiKey ? '•••••••• сохранён — введите, чтобы заменить' : 'sk_…'}
+            autoComplete="off"
+          />
+          <span className="muted small">elevenlabs.io → Developers → API Keys. Права: Text to Speech, Sound Effects, Voices (read), User (read).</span>
+        </label>
+        <label>
+          Адрес API
+          <input value={form.baseUrl} onChange={(e) => setForm({ ...form, baseUrl: e.target.value })} placeholder="https://api.elevenlabs.io" />
+          <span className="muted small">Можно указать региональный сервер или прокси.</span>
+        </label>
+      </div>
+      <div className="row">
+        <label>
+          Голос по умолчанию
+          {voices ? (
+            <select
+              value={form.voiceId}
+              onChange={(e) => {
+                const v = voices.find((x) => x.voiceId === e.target.value);
+                setForm({ ...form, voiceId: e.target.value, voiceName: v?.name ?? '' });
+              }}
+            >
+              <option value="">— выберите —</option>
+              {voices.map((v) => (
+                <option key={v.voiceId} value={v.voiceId}>
+                  {v.name}
+                  {Object.values(v.labels).length ? ` · ${Object.values(v.labels).slice(0, 3).join(', ')}` : ''}
+                </option>
+              ))}
+            </select>
+          ) : (
+            <div className="inline">
+              <input value={form.voiceName ? `${form.voiceName} (${form.voiceId})` : form.voiceId} readOnly placeholder="не выбран" />
+              <button type="button" onClick={loadVoices} disabled={busy || (!el.hasApiKey && !key)}>
+                Выбрать…
+              </button>
+            </div>
+          )}
+          {selected?.previewUrl && <audio controls preload="none" src={selected.previewUrl} className="preview" />}
+        </label>
+        <label>
+          Модель
+          <input list="el-models" value={form.modelId} onChange={(e) => setForm({ ...form, modelId: e.target.value })} />
+          <datalist id="el-models">
+            {EL_MODELS.map((m) => (
+              <option key={m} value={m} />
+            ))}
+          </datalist>
+          <span className="muted small">eleven_multilingual_v2 — качество и русский язык, flash — быстро и дёшево.</span>
+        </label>
+      </div>
+      <div className="row">
+        <label>
+          Формат файла
+          <select value={form.outputFormat} onChange={(e) => setForm({ ...form, outputFormat: e.target.value })}>
+            {ELEVENLABS_FORMATS.map((f) => (
+              <option key={f} value={f}>
+                {f}
+              </option>
+            ))}
+          </select>
+          <span className="muted small">mp3 192 kbps — с тарифа Creator, WAV 44.1 кГц — с тарифа Pro.</span>
+        </label>
+        <label>
+          Лимит символов на один запрос
+          <input type="number" min={100} max={40000} value={form.maxCharsPerRequest} onChange={(e) => setForm({ ...form, maxCharsPerRequest: Number(e.target.value) })} />
+          <span className="muted small">ElevenLabs списывает символы; длинный текст агент разобьёт на части.</span>
+        </label>
+      </div>
+      {msg && <div className={msg.ok ? 'ok-text small' : 'error small'}>{msg.text}</div>}
+      <div className="actions">
+        {el.hasApiKey && (
+          <button type="button" className="ghost danger" onClick={() => confirm('Удалить сохранённый ключ ElevenLabs?') && save({ apiKey: '' })}>
+            Удалить ключ
+          </button>
+        )}
+        <button type="button" onClick={test} disabled={busy || (!el.hasApiKey && !key)}>
+          Проверить ключ
         </button>
         <button type="button" className="primary" disabled={!dirty || busy} onClick={() => save()}>
           Сохранить

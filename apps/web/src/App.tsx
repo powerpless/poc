@@ -4,6 +4,7 @@ import {
   HUMAN,
   type Approval,
   type Autonomy,
+  type Media,
   type Project,
   type ProjectState,
   type Run,
@@ -367,7 +368,7 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
 // ------------------------------------------------------------ project view
 
 function ProjectView({ api, state, act, onDelete }: { api: Api; state: ProjectState; act: (fn: () => Promise<unknown>) => void; onDelete: () => void }) {
-  const { project: p, agents, tasks, messages, approvals, runs } = state;
+  const { project: p, agents, tasks, messages, approvals, runs, media } = state;
   const base = `/api/projects/${p.id}`;
   const pending = approvals.filter((a) => a.status === 'pending');
   const [tab, setTab] = useState<'chat' | 'tasks' | 'runs'>('chat');
@@ -471,12 +472,14 @@ function ProjectView({ api, state, act, onDelete }: { api: Api; state: ProjectSt
             onSend={(to, body) => act(() => api.post(`${base}/messages`, { to, body }))}
             onDelete={(id) => act(() => api.del(`${base}/messages/${id}`))}
             onClear={() => confirm('Очистить всю переписку проекта? Задачи и код останутся.') && act(() => api.del(`${base}/messages`))}
+            mediaUrl={(id) => api.mediaUrl(id)}
           />
         </div>
         <div className={`pane ${tab === 'tasks' ? 'show' : ''}`}>
           <Tasks tasks={tasks} onCancel={(id) => act(() => api.post(`${base}/tasks/${id}/cancel`))} onCreate={(title, description) => act(() => api.post(`${base}/tasks`, { title, description }))} />
         </div>
         <div className={`pane ${tab === 'runs' ? 'show' : ''}`}>
+          <MediaList media={media} mediaUrl={(id) => api.mediaUrl(id)} onDelete={(id) => confirm('Удалить аудио из хаба? Файл в репозитории останется.') && act(() => api.del(`/api/media/${id}`))} />
           <Runs runs={runs} />
         </div>
       </div>
@@ -521,12 +524,14 @@ function Chat({
   onSend,
   onDelete,
   onClear,
+  mediaUrl,
 }: {
   messages: ProjectState['messages'];
   agents: string[];
   onSend: (to: string | null, body: string) => void;
   onDelete: (id: number) => void;
   onClear: () => void;
+  mediaUrl: (id: string) => string;
 }) {
   const [to, setTo] = useState<string>(agents[0] ?? '');
   const [body, setBody] = useState('');
@@ -560,6 +565,7 @@ function Chat({
               </button>
             </div>
             <div className="body">{m.body}</div>
+            {m.mediaId && <AudioPlayer src={mediaUrl(m.mediaId)} />}
           </div>
         ))}
         <div ref={end} />
@@ -642,6 +648,45 @@ function Tasks({ tasks, onCancel, onCreate }: { tasks: Task[]; onCancel: (id: st
         <button>Добавить</button>
       </form>
     </div>
+  );
+}
+
+function AudioPlayer({ src }: { src: string }) {
+  return (
+    <div className="audio">
+      <audio controls preload="none" src={src} />
+      <a href={src} download className="small">
+        скачать
+      </a>
+    </div>
+  );
+}
+
+function MediaList({ media, mediaUrl, onDelete }: { media: Media[]; mediaUrl: (id: string) => string; onDelete: (id: string) => void }) {
+  if (!media.length) return null;
+  const chars = media.reduce((n, m) => n + m.chars, 0);
+  return (
+    <details className="media-list" open>
+      <summary>
+        <strong>Аудио ({media.length})</strong>
+        <span className="muted small"> · {chars.toLocaleString()} симв. ElevenLabs</span>
+      </summary>
+      {media.map((m) => (
+        <div key={m.id} className="media-item">
+          <div className="small">
+            <span>{m.kind === 'speech' ? '🔊' : '🎵'}</span> <strong>{m.path}</strong>
+            <span className="muted">
+              {' '}
+              · {m.agent} · {(m.bytes / 1024).toFixed(0)} KB{m.voice ? ` · ${m.voice}` : ''}
+            </span>
+            <button className="msg-del" title="Удалить" aria-label={`Удалить ${m.path}`} onClick={() => onDelete(m.id)}>
+              ×
+            </button>
+          </div>
+          <AudioPlayer src={mediaUrl(m.id)} />
+        </div>
+      ))}
+    </details>
   );
 }
 

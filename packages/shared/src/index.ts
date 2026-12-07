@@ -68,6 +68,8 @@ export interface Message {
   to: string | null; // agent name | 'human' | null (everyone)
   body: string;
   taskId: string | null;
+  /** Attached generated media (audio player in the UI). */
+  mediaId: string | null;
   createdAt: string;
 }
 
@@ -104,6 +106,7 @@ export interface ProjectState {
   messages: Message[];
   approvals: Approval[];
   runs: Run[];
+  media: Media[];
 }
 
 // ---------------------------------------------------------------- providers
@@ -150,9 +153,63 @@ export const DEFAULT_GIT_SETTINGS: GitSettings = {
   authorEmail: 'agent-hub@localhost',
 };
 
+export interface ElevenLabsSettings {
+  enabled: boolean;
+  /** Never sent to the UI — only `hasApiKey`. */
+  apiKey?: string;
+  hasApiKey?: boolean;
+  /** API base (regional endpoint or proxy). */
+  baseUrl: string;
+  /** Default voice for text-to-speech. */
+  voiceId: string;
+  voiceName: string;
+  modelId: string;
+  /** codec_samplerate_bitrate, e.g. mp3_44100_128. */
+  outputFormat: string;
+  /** Hard cap per generation request (ElevenLabs bills per character). */
+  maxCharsPerRequest: number;
+}
+
+export const DEFAULT_ELEVENLABS_SETTINGS: ElevenLabsSettings = {
+  enabled: false,
+  baseUrl: 'https://api.elevenlabs.io',
+  voiceId: '',
+  voiceName: '',
+  modelId: 'eleven_multilingual_v2',
+  outputFormat: 'mp3_44100_128',
+  maxCharsPerRequest: 5000,
+};
+
+export const ELEVENLABS_FORMATS = ['mp3_44100_128', 'mp3_44100_192', 'mp3_44100_64', 'mp3_22050_32', 'opus_48000_128', 'wav_44100', 'wav_24000'];
+
+/** File extension + MIME for an ElevenLabs output format. */
+export function audioFormatInfo(format: string): { ext: string; mime: string } {
+  if (format.startsWith('mp3')) return { ext: 'mp3', mime: 'audio/mpeg' };
+  if (format.startsWith('opus')) return { ext: 'ogg', mime: 'audio/ogg' };
+  if (format.startsWith('wav')) return { ext: 'wav', mime: 'audio/wav' };
+  return { ext: 'bin', mime: 'application/octet-stream' };
+}
+
 export interface Settings {
   providers: Record<Provider, ProviderSettings>;
   git: GitSettings;
+  elevenlabs: ElevenLabsSettings;
+}
+
+export interface Media {
+  id: string;
+  projectId: string;
+  agent: string;
+  kind: 'speech' | 'sfx';
+  /** Path inside the repository the file was written to. */
+  path: string;
+  /** Spoken text or sound-effect prompt. */
+  prompt: string;
+  voice: string;
+  mime: string;
+  bytes: number;
+  chars: number;
+  createdAt: string;
 }
 
 /** Accepted remote URL forms. Option-like strings ("-…") and exotic transports are rejected. */
@@ -203,6 +260,7 @@ export type HubEvent =
   /** ids = null means the whole chat was cleared. */
   | { type: 'messages.deleted'; projectId: string; ids: number[] | null }
   | { type: 'project.deleted'; projectId: string }
+  | { type: 'media.created'; projectId: string; media: Media }
   /** Runner instruction: make sure the repo exists (clone it) and report. */
   | { type: 'project.prepare'; projectId: string }
   /** Runner instruction: fetch/fast-forward base from origin, optionally push. */

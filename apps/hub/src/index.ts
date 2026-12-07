@@ -3,7 +3,9 @@ import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
 import { existsSync } from 'node:fs';
-import { resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { ElevenLabs, ElevenLabsError } from '@agent-hub/shared/elevenlabs';
 import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
@@ -22,6 +24,7 @@ if (!ADMIN_TOKEN || ADMIN_TOKEN === 'change-me') {
   console.warn('[hub] WARNING: HUB_ADMIN_TOKEN is not set to a real secret. Do NOT expose this hub publicly.');
 }
 
+const MEDIA_DIR = resolve(process.env.HUB_MEDIA_DIR ?? join(dirname(DB_PATH), 'media'));
 const db = openDb(DB_PATH);
 // Anything that was mid-run when the hub stopped is retried by the next runner.
 db.exec(`UPDATE agents SET state = 'queued' WHERE state = 'running'; UPDATE runs SET status = 'error', finished_at = datetime('now') WHERE status = 'running';`);
@@ -148,7 +151,9 @@ app.register(async (api) => {
   });
 
   api.delete('/projects/:id', async (req) => {
-    store.deleteProject((req.params as any).id);
+    const id = (req.params as any).id as string;
+    store.deleteProject(id);
+    if (/^p_[a-z0-9]+$/.test(id)) await rm(join(MEDIA_DIR, id), { recursive: true, force: true });
     return { ok: true };
   });
 
@@ -237,7 +242,87 @@ app.register(async (api) => {
     return store.updateGitSettings(patch);
   });
 
+  // ---- ElevenLabs
+  api.put('/settings/elevenlabs', async (req) => {
+    const patch = z
+      .object({
+        enabled: z.boolean().optional(),
+        apiKey: z.string().trim().optional(),
+        baseUrl: z.string().trim().refine((s) => s === '' || /^https?:\/\//.test(s), 'base URL must start with http(s)://').optional(),
+        voiceId: z.string().trim().max(100).optional(),
+        voiceName: z.string().max(200).optional(),
+        modelId: z.string().trim().max(100).optional(),
+        outputFormat: z.string().regex(/^(mp3|opus|wav|pcm)_\d+(_\d+)?$/).optional(),
+        maxCharsPerRequest: z.number().int().min(100).max(40_000).optional(),
+      })
+      .parse(req.body);
+    return store.updateElevenLabsSettings(patch);
+  });
+
+  const elevenlabs = () => new ElevenLabs(store.getSettingsRaw().elevenlabs, 30_000);
+  api.post('/settings/elevenlabs/test', async () => {
+    const client = elevenlabs();
+    try {
+      return { ok: true, subscription: await client.subscription() };
+    } catch (e) {
+      // Restricted keys may lack user_read; listing voices still proves the key works.
+      if (e instanceof ElevenLabsError && e.status === 401) {
+        const voices = await client.voices().catch(() => null);
+        if (voices) return { ok: true, subscription: null, voices: voices.length };
+      }
+      throw new HubError((e as Error).message, 502);
+    }
+  });
+  api.get('/elevenlabs/voices', async () => {
+    try {
+      return await elevenlabs().voices();
+    } catch (e) {
+      throw new HubError((e as Error).message, 502);
+    }
+  });
+
+  api.get('/projects/:id/media', async (req) => store.listMedia((req.params as any).id));
+  api.delete('/media/:id', async (req) => {
+    const file = store.deleteMedia((req.params as any).id);
+    await rm(join(MEDIA_DIR, file), { force: true });
+    return { ok: true };
+  });
+
   api.get('/runner/settings', async () => store.getSettingsRaw());
+  api.post(
+    '/runner/media',
+    { bodyLimit: 60 * 1024 * 1024 },
+    async (req) => {
+      const b = z
+        .object({
+          projectId: z.string(),
+          agent: z.string(),
+          kind: z.enum(['speech', 'sfx']),
+          path: z.string().max(500),
+          prompt: z.string().max(50_000),
+          voice: z.string().max(200).default(''),
+          mime: z.string().regex(/^audio\/[\w.+-]+$/),
+          chars: z.number().int().min(0),
+          dataBase64: z.string().min(1),
+        })
+        .parse(req.body);
+      const data = Buffer.from(b.dataBase64, 'base64');
+      const ext = b.mime === 'audio/mpeg' ? 'mp3' : b.mime === 'audio/ogg' ? 'ogg' : b.mime === 'audio/wav' ? 'wav' : 'bin';
+      store.getProject(b.projectId);
+      const id = store.newMediaId();
+      const rel = join(b.projectId, `${id}.${ext}`);
+      await mkdir(join(MEDIA_DIR, b.projectId), { recursive: true });
+      await writeFile(join(MEDIA_DIR, rel), data);
+      const icon = b.kind === 'speech' ? '🔊' : '🎵';
+      const what = b.kind === 'speech' ? `Озвучка (${b.chars} симв., голос ${b.voice || '?'})` : 'Звуковой эффект';
+      return store.addMedia(
+        id,
+        { projectId: b.projectId, agent: b.agent, kind: b.kind, path: b.path, prompt: b.prompt, voice: b.voice, mime: b.mime, bytes: data.length, chars: b.chars },
+        rel,
+        `${icon} ${what} → ${b.path}\n${b.prompt.length > 300 ? b.prompt.slice(0, 300) + '…' : b.prompt}`,
+      );
+    },
+  );
   api.post('/runner/projects/:id/message', async (req) => {
     const b = z.object({ body: z.string().min(1), to: z.string().nullish() }).parse(req.body);
     return store.postMessage((req.params as any).id, 'system', b.to ?? null, b.body, null, false);
@@ -268,6 +353,20 @@ app.register(async (api) => {
     return { ok: true };
   });
 }, { prefix: '/api' });
+
+// Audio files: <audio src> cannot send headers, so the admin token may come as ?token=.
+app.get('/media/:id', async (req, reply) => {
+  if (!ADMIN_TOKEN || !safeEq(bearer(req), ADMIN_TOKEN)) return reply.code(401).send({ error: 'unauthorized' });
+  const { media, file } = store.getMediaFile((req.params as any).id);
+  const data = await readFile(join(MEDIA_DIR, file)).catch(() => null);
+  if (!data) return reply.code(404).send({ error: 'file missing' });
+  const name = media.path.split(/[\\/]/).pop() || `${media.id}`;
+  return reply
+    .header('content-type', media.mime)
+    .header('cache-control', 'private, max-age=86400')
+    .header('content-disposition', `inline; filename="${name.replace(/[^\w.-]/g, '_')}"`)
+    .send(data);
+});
 
 // -------------------------------------------------------------------- MCP
 // Stateless Streamable HTTP: each request authenticates with the agent's token.

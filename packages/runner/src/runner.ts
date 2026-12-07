@@ -5,6 +5,7 @@ import { createInterface } from 'node:readline';
 import {
   HUMAN,
   agentBranch,
+  audioFormatInfo,
   type AgentWithToken,
   type GitSettings,
   type HubEvent,
@@ -17,6 +18,7 @@ import {
 } from '@agent-hub/shared';
 import { buildEnv, checkStatus, login, logout, testConnection, type Streamed } from './providers.ts';
 import { buildInvocation } from './agents.ts';
+import { MediaMcpHost } from './media-mcp.ts';
 import {
   authorEnv,
   autoCommit,
@@ -83,7 +85,11 @@ export class Runner {
   stop() {
     this.stopped = true;
     this.ws?.close();
+    this.media.stop();
   }
+
+  /** Local MCP server with ElevenLabs tools for executor turns. */
+  private media = new MediaMcpHost();
 
   private connect() {
     if (this.stopped) return;
@@ -292,6 +298,7 @@ export class Runner {
 
     const logChunk = (s: string) => this.api('POST', `/api/runner/runs/${run.id}/log`, { chunk: s + '\n' }).catch(() => {});
     let status: 'ok' | 'error' = 'ok';
+    let mediaSession: { token: string; close: () => void } | null = null;
     try {
       if (!providerSettings.enabled) throw new Error(`Провайдер ${agent.provider} отключён в настройках`);
       const repo = await this.repoFor(p, settings.git);
@@ -311,6 +318,30 @@ export class Runner {
       const conflict = await syncWithBase(cwd, p.baseBranch);
       if (conflict) notes.push(conflict);
 
+      const el = settings.elevenlabs;
+      const audioAvailable = el.enabled && !!el.apiKey;
+      if (audioAvailable && agent.role === 'executor') {
+        await this.media.start();
+        mediaSession = this.media.open({
+          projectId,
+          agent: agentName,
+          cwd,
+          settings: el,
+          upload: (m) =>
+            this.api('POST', '/api/runner/media', {
+              projectId,
+              agent: agentName,
+              kind: m.kind,
+              path: m.path,
+              prompt: m.prompt,
+              voice: m.voice,
+              mime: m.mime,
+              chars: m.chars,
+              dataBase64: m.data.toString('base64'),
+            }),
+        });
+      }
+
       const inv = buildInvocation({
         project: p,
         agent,
@@ -321,11 +352,15 @@ export class Runner {
         reasons,
         notes,
         settings: providerSettings,
+        media: mediaSession
+          ? { url: this.media.url, token: mediaSession.token, voice: el.voiceName || el.voiceId, maxChars: el.maxCharsPerRequest, ext: audioFormatInfo(el.outputFormat).ext }
+          : undefined,
+        audioAvailable,
       });
       this.gitIdentity = authorEnv(settings.git);
       setAuthor(settings.git.authorName, settings.git.authorEmail);
       this.log(`▶ ${agentName}@${p.name}: ${reasons.join('; ')}`);
-      await logChunk(`▶ ${inv.command} (${p.autonomy}) in ${cwd}`);
+      await logChunk(`▶ ${inv.command} (${p.autonomy}) in ${cwd}${mediaSession ? ' · 🔊 ElevenLabs' : ''}`);
       const code = await this.exec(inv, cwd, logChunk);
       if (code !== 0) status = 'error';
       if (agent.role === 'executor' && (await autoCommit(cwd, 'WIP: auto-commit by agent-hub after turn'))) {
@@ -337,6 +372,7 @@ export class Runner {
       await logChunk(`❌ ${(e as Error).message}`);
       this.log(`${agentName}: ${(e as Error).message}`);
     } finally {
+      mediaSession?.close();
       await this.api('POST', `/api/runner/runs/${run.id}/finish`, { status, requeue: hasMore() }).catch(() => {});
     }
   }

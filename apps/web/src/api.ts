@@ -46,6 +46,11 @@ export class Api {
     return j as T;
   }
 
+  /** URL for <audio src>: elements cannot send headers, so the token goes in the query. */
+  mediaUrl(id: string) {
+    return this.url(`/media/${encodeURIComponent(id)}?token=${encodeURIComponent(this.auth.token)}`);
+  }
+
   get = <T = any>(p: string) => this.req<T>('GET', p);
   post = <T = any>(p: string, b: unknown = {}) => this.req<T>('POST', p, b);
   patch = <T = any>(p: string, b: unknown) => this.req<T>('PATCH', p, b);

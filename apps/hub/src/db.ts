@@ -76,6 +76,21 @@ export function openDb(path: string): DatabaseSync {
       created_at TEXT NOT NULL
     );
 
+    CREATE TABLE IF NOT EXISTS media (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      agent TEXT NOT NULL,
+      kind TEXT NOT NULL,
+      path TEXT NOT NULL,
+      prompt TEXT NOT NULL DEFAULT '',
+      voice TEXT NOT NULL DEFAULT '',
+      mime TEXT NOT NULL,
+      bytes INTEGER NOT NULL,
+      chars INTEGER NOT NULL DEFAULT 0,
+      file TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -104,4 +119,5 @@ function migrate(db: DatabaseSync) {
   };
   add('projects', 'repo_url', "TEXT NOT NULL DEFAULT ''");
   add('projects', 'auto_push', 'INTEGER NOT NULL DEFAULT 0');
+  add('messages', 'media_id', 'TEXT');
 }

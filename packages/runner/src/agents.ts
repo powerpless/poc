@@ -23,9 +23,16 @@ export interface InvocationInput {
   reasons: string[];
   notes: string[];
   settings: ProviderSettings;
+  /** Local media MCP server (ElevenLabs) for this turn; only given to the executor. */
+  media?: { url: string; token: string; voice: string; maxChars: number; ext: string };
+  /** Audio generation is configured for the project (lets the architect plan audio tasks). */
+  audioAvailable?: boolean;
 }
 
 const TOKEN_ENV = 'AGENT_HUB_TOKEN';
+const MEDIA_TOKEN_ENV = 'AGENT_HUB_MEDIA_TOKEN';
+/** TTS of a long script can take a while. */
+const MEDIA_TOOL_TIMEOUT_SEC = 300;
 
 export function buildInvocation(i: InvocationInput): Invocation {
   const prompt = buildPrompt(i);
@@ -34,7 +41,26 @@ export function buildInvocation(i: InvocationInput): Invocation {
 
 // ------------------------------------------------------------------ prompts
 
-function buildPrompt({ project, agent, team, cwd, reasons, notes }: InvocationInput): string {
+function mediaText(i: InvocationInput): string {
+  if (i.media) {
+    return `
+Audio generation (ElevenLabs) is available through the "media" MCP server:
+- media elevenlabs_text_to_speech: speak a finished script into an audio file in the repo (default voice ${i.media.voice || 'not set'}, max ${i.media.maxChars} chars per call — split longer scripts into numbered parts like audio/part-01.${i.media.ext}).
+- media elevenlabs_sound_effect: generate a sound effect / ambience from a prompt.
+- media elevenlabs_list_voices: list voices if a task asks for a specific one.
+Write and proofread the text before generating — every character is billed. Commit the generated files together with the script.
+`;
+  }
+  if (i.audioAvailable && i.agent.role === 'architect') {
+    return `
+The executor can generate speech and sound effects with ElevenLabs (files saved into the repo). You may plan tasks like "write a voice-over script and generate audio/intro.mp3"; specify the voice/tone and target length in the task.
+`;
+  }
+  return '';
+}
+
+function buildPrompt(i: InvocationInput): string {
+  const { project, agent, team, cwd, reasons, notes } = i;
   const others = team.filter((a) => a.name !== agent.name);
   const executor = team.find((a) => a.role === 'executor')?.name ?? 'executor';
   const base = project.baseBranch;
@@ -56,7 +82,7 @@ Teammates: ${others.map((a) => `"${a.name}" (${a.role})`).join(', ')}, and the h
 Project: ${project.name}. Autonomy mode: ${project.autonomy}.
 
 ${roleText[agent.role]}
-
+${mediaText(i)}
 Working directory: ${cwd}
 This is a git worktree on branch ${agentBranch(agent.name)} (base branch: ${base}).${
     project.repoUrl ? `\nThe project is cloned from a remote repository. Never run git push/pull/fetch yourself — the runner syncs with the remote and merges approved work.` : ''
@@ -79,11 +105,19 @@ function codex(i: InvocationInput, prompt: string): Invocation {
   args.push('-c', `mcp_servers.hub.bearer_token_env_var=${JSON.stringify(TOKEN_ENV)}`);
   // `codex exec` cannot prompt, so hub tools must be pre-approved or every call fails.
   args.push('-c', 'mcp_servers.hub.default_tools_approval_mode="approve"');
+  const env: Record<string, string> = { [TOKEN_ENV]: i.agent.token };
+  if (i.media) {
+    args.push('-c', `mcp_servers.media.url=${JSON.stringify(i.media.url)}`);
+    args.push('-c', `mcp_servers.media.bearer_token_env_var=${JSON.stringify(MEDIA_TOKEN_ENV)}`);
+    args.push('-c', 'mcp_servers.media.default_tools_approval_mode="approve"');
+    args.push('-c', `mcp_servers.media.tool_timeout_sec=${MEDIA_TOOL_TIMEOUT_SEC}`);
+    env[MEDIA_TOKEN_ENV] = i.media.token;
+  }
   args.push(...codexSandbox(i.project.autonomy, i.agent.role, i.repoGitDir));
   const conn = codexConnection(i.settings, i.agent.model);
   args.push(...conn.args);
   args.push('-'); // prompt from stdin
-  return { command: 'codex', args, env: { ...conn.env, [TOKEN_ENV]: i.agent.token }, unset: conn.unset, stdin: prompt, summarize: summarizeCodex };
+  return { command: 'codex', args, env: { ...conn.env, ...env }, unset: conn.unset, stdin: prompt, summarize: summarizeCodex };
 }
 
 function codexSandbox(autonomy: Autonomy, role: Role, gitDir: string): string[] {
@@ -125,30 +159,34 @@ function summarizeCodex(line: string): string | null {
 // ------------------------------------------------------------------ claude
 
 function claude(i: InvocationInput, prompt: string): Invocation {
-  const mcpConfig = {
-    mcpServers: {
-      hub: { type: 'http', url: i.mcpUrl, headers: { Authorization: `Bearer \${${TOKEN_ENV}}` } },
-    },
+  const servers: Record<string, unknown> = {
+    hub: { type: 'http', url: i.mcpUrl, headers: { Authorization: `Bearer \${${TOKEN_ENV}}` } },
   };
-  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--mcp-config', JSON.stringify(mcpConfig), '--strict-mcp-config'];
-  args.push(...claudePermissions(i.project.autonomy, i.agent.role));
+  const env: Record<string, string> = { [TOKEN_ENV]: i.agent.token };
+  if (i.media) {
+    servers.media = { type: 'http', url: i.media.url, headers: { Authorization: `Bearer \${${MEDIA_TOKEN_ENV}}` } };
+    env[MEDIA_TOKEN_ENV] = i.media.token;
+    env.MCP_TOOL_TIMEOUT = String(MEDIA_TOOL_TIMEOUT_SEC * 1000);
+  }
+  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--mcp-config', JSON.stringify({ mcpServers: servers }), '--strict-mcp-config'];
+  args.push(...claudePermissions(i.project.autonomy, i.agent.role, i.media ? ['mcp__hub', 'mcp__media'] : ['mcp__hub']));
   const conn = claudeConnection(i.settings, i.agent.model);
   args.push(...conn.args);
-  return { command: 'claude', args, env: { ...conn.env, [TOKEN_ENV]: i.agent.token }, unset: conn.unset, stdin: prompt, summarize: summarizeClaude };
+  return { command: 'claude', args, env: { ...conn.env, ...env }, unset: conn.unset, stdin: prompt, summarize: summarizeClaude };
 }
 
-function claudePermissions(autonomy: Autonomy, role: Role): string[] {
+function claudePermissions(autonomy: Autonomy, role: Role, mcp: string[]): string[] {
   if (autonomy === 'bypass') return ['--dangerously-skip-permissions'];
   const readOnly = ['Read', 'Grep', 'Glob', 'Bash(git log:*)', 'Bash(git diff:*)', 'Bash(git show:*)', 'Bash(git status:*)'];
   if (role === 'architect') {
     // Only pre-approved tools run; anything else is denied without prompting.
-    return ['--permission-mode', 'dontAsk', '--allowedTools', 'mcp__hub', ...readOnly];
+    return ['--permission-mode', 'dontAsk', '--allowedTools', ...mcp, ...readOnly];
   }
   const git = ['Bash(git add:*)', 'Bash(git commit:*)', 'Bash(git merge:*)'];
-  if (autonomy === 'manual') return ['--permission-mode', 'acceptEdits', '--allowedTools', 'mcp__hub', ...readOnly, ...git];
-  if (autonomy === 'review') return ['--permission-mode', 'acceptEdits', '--allowedTools', 'mcp__hub', ...readOnly, ...git];
+  if (autonomy === 'manual') return ['--permission-mode', 'acceptEdits', '--allowedTools', ...mcp, ...readOnly, ...git];
+  if (autonomy === 'review') return ['--permission-mode', 'acceptEdits', '--allowedTools', ...mcp, ...readOnly, ...git];
   // auto: classifier-backed auto mode decides per action.
-  return ['--permission-mode', 'auto', '--allowedTools', 'mcp__hub', ...git];
+  return ['--permission-mode', 'auto', '--allowedTools', ...mcp, ...git];
 }
 
 function summarizeClaude(line: string): string | null {
