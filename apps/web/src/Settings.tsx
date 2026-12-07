@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { ELEVENLABS_FORMATS } from '@agent-hub/shared';
-import type { AuthMode, ElevenLabsSettings, GitSettings, Provider, ProviderSettings, ProviderStatus, RunnerStatus, Settings } from '@agent-hub/shared';
+import type { AuthMode, ElevenLabsSettings, GitSettings, Provider, ProviderAction, ProviderSettings, ProviderStatus, RunnerStatus, Settings } from '@agent-hub/shared';
 import type { Api } from './api.ts';
 
 export interface SettingsData {
@@ -121,7 +121,7 @@ function ProviderCard({
     }
   };
 
-  const command = async (action: 'check' | 'test' | 'login' | 'logout') => {
+  const command = async (action: ProviderAction) => {
     setMsg('');
     try {
       if (dirty) await save();
@@ -196,9 +196,15 @@ function ProviderCard({
       {form.authMode === 'subscription' && (
         <div className="sub-box">
           <div className="small">
-            {provider === 'codex'
-              ? '«Войти» запустит вход по коду устройства: ниже появятся ссылка и код — откройте ссылку, войдите в ChatGPT и введите код.'
-              : '«Войти» откроет окно входа Claude на машине runner’а. Для удалённого runner’а удобнее токен: выполните там `claude setup-token` и вставьте результат.'}
+            {provider === 'codex' ? (
+              <>
+                <b>Войти через браузер</b> — откроется страница входа ChatGPT на компьютере, где работает runner (подходит, когда runner на этом же
+                компьютере). <b>По коду устройства</b> — для runner’а на сервере: ниже появятся ссылка и код. Этот способ нужно сначала разрешить в ChatGPT →
+                Настройки → Безопасность → «вход по коду устройства для Codex».
+              </>
+            ) : (
+              '«Войти» откроет окно входа Claude на машине runner’а. Для удалённого runner’а удобнее токен: выполните там `claude setup-token` и вставьте результат.'
+            )}
           </div>
           {provider === 'claude' && (
             <label>
@@ -208,8 +214,13 @@ function ProviderCard({
           )}
           <div className="actions left">
             <button type="button" className="primary" disabled={!online || activity?.running} onClick={() => command('login')}>
-              Войти
+              {provider === 'codex' ? 'Войти через браузер' : 'Войти'}
             </button>
+            {provider === 'codex' && (
+              <button type="button" disabled={!online || activity?.running} onClick={() => command('login_device')}>
+                По коду устройства
+              </button>
+            )}
             <button type="button" className="ghost danger" disabled={!online || activity?.running} onClick={() => confirm(`Выйти из ${meta.cli} на машине runner’а?`) && command('logout')}>
               Выйти
             </button>
@@ -248,7 +259,7 @@ function ProviderCard({
       {activity && (
         <div className="activity">
           <div className="small muted">
-            {{ test: 'Проверка подключения', login: 'Вход', logout: 'Выход', check: 'Статус' }[activity.action] ?? activity.action}
+            {{ test: 'Проверка подключения', login: 'Вход через браузер', login_device: 'Вход по коду устройства', logout: 'Выход', check: 'Статус' }[activity.action] ?? activity.action}
             {activity.running ? ' — выполняется…' : ''}
           </div>
           <pre className="log">

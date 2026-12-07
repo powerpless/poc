@@ -245,7 +245,8 @@ export interface RunnerStatus {
   providers: Partial<Record<Provider, ProviderStatus>>;
 }
 
-export type ProviderAction = 'check' | 'test' | 'login' | 'logout';
+/** login = browser flow on the runner machine; login_device = device code (for remote/headless runners). */
+export type ProviderAction = 'check' | 'test' | 'login' | 'login_device' | 'logout';
 
 /** Events pushed over the /ws socket. */
 export type HubEvent =

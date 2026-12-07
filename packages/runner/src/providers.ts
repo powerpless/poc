@@ -163,12 +163,24 @@ export function testConnection(provider: Provider, s: ProviderSettings, onOutput
   return stream('claude', ['-p', '--strict-mcp-config', '--permission-mode', 'dontAsk', ...conn.args], env, onOutput, { stdin: prompt, timeoutMs: 180_000, cwd });
 }
 
-export function login(provider: Provider, s: ProviderSettings, onOutput: (c: string) => void): Streamed | string {
+export function login(provider: Provider, s: ProviderSettings, onOutput: (c: string) => void, device = false): Streamed | string {
   if (s.authMode === 'api_key') return 'В режиме API-ключа вход не нужен — ключ передаётся при каждом запуске.';
   const env = buildEnv(connectionFor(provider, s, null));
   if (provider === 'codex') {
-    // Device flow prints a URL + code, so it also works for runners on a remote server.
-    return stream('codex', ['login', '--device-auth'], env, onOutput, { timeoutMs: 15 * 60_000 });
+    if (device) {
+      // Device flow prints a URL + code, so it also works for runners on a remote server.
+      // Needs "device code authorization" enabled in ChatGPT security settings.
+      const hint = (c: string) =>
+        onOutput(
+          /enable device code|включите вход по коду|device code authorization/i.test(c)
+            ? `${c}\n→ Включите вход по коду устройства: ChatGPT → Настройки → Безопасность. Или используйте «Войти через браузер».\n`
+            : c,
+        );
+      return stream('codex', ['login', '--device-auth'], env, hint, { timeoutMs: 15 * 60_000 });
+    }
+    // Browser flow: codex opens the sign-in page and receives the callback on localhost of the runner machine.
+    onOutput('Открываю страницу входа ChatGPT в браузере на машине runner’а… Если окно не открылось — перейдите по ссылке ниже.\n');
+    return stream('codex', ['login'], env, onOutput, { timeoutMs: 15 * 60_000 });
   }
   if (s.authMode === 'subscription' && s.oauthToken) return 'Используется токен из `claude setup-token` — отдельный вход не нужен.';
   return stream('claude', ['auth', 'login', '--claudeai'], env, onOutput, { timeoutMs: 15 * 60_000 });

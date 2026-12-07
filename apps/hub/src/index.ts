@@ -224,7 +224,7 @@ app.register(async (api) => {
   });
 
   api.post('/settings/providers/:provider/:action', async (req) => {
-    const action = z.enum(['check', 'test', 'login', 'logout']).parse((req.params as any).action);
+    const action = z.enum(['check', 'test', 'login', 'login_device', 'logout']).parse((req.params as any).action);
     store.runnerCommand(providerParam(req), action);
     return { ok: true };
   });

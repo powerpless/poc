@@ -455,7 +455,12 @@ export class Runner {
       timer ??= setTimeout(() => ((timer = null), void push(true)), 400);
     };
     const started = Date.now();
-    const proc = action === 'test' ? testConnection(provider, s, onOutput) : action === 'login' ? login(provider, s, onOutput) : logout(provider, onOutput);
+    const proc =
+      action === 'test'
+        ? testConnection(provider, s, onOutput)
+        : action === 'login' || action === 'login_device'
+          ? login(provider, s, onOutput, action === 'login_device')
+          : logout(provider, onOutput);
     if (typeof proc === 'string') {
       output = proc;
       await push(false);
