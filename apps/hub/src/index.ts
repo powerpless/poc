@@ -9,6 +9,7 @@ import { createReadStream, createWriteStream } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { pipeline } from 'node:stream/promises';
 import { RunnerRpc } from './runner-rpc.ts';
+import { registerProfileFileDownload, registerProfileRoutes } from './profiles-api.ts';
 import { ElevenLabs, ElevenLabsError } from '@agent-hub/shared/elevenlabs';
 import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
@@ -29,6 +30,7 @@ if (!ADMIN_TOKEN || ADMIN_TOKEN === 'change-me') {
   console.warn('[hub] WARNING: HUB_ADMIN_TOKEN is not set to a real secret. Do NOT expose this hub publicly.');
 }
 
+const PROFILE_DIR = resolve(process.env.HUB_PROFILE_DIR ?? join(dirname(DB_PATH), 'profiles'));
 const ARTIFACT_DIR = resolve(process.env.HUB_ARTIFACT_DIR ?? join(dirname(DB_PATH), 'artifacts'));
 /** Versions larger than this stay on the runner only (metadata is still registered). */
 const ARTIFACT_MAX_BYTES = Number(process.env.HUB_ARTIFACT_MAX_MB ?? 2048) * 1024 * 1024;
@@ -133,6 +135,7 @@ app.register(async (api) => {
         goal: z.string().default(''),
         repoPath: z.string().default(''),
         kind: z.enum(['development', 'production']).default('development'),
+        profileId: z.string().nullish(),
         repoUrl: repoUrlSchema.default(''),
         autoPush: z.boolean().default(false),
         baseBranch: branchSchema.default('main'),
@@ -153,6 +156,7 @@ app.register(async (api) => {
       .object({
         name: z.string().min(1).optional(),
         goal: z.string().optional(),
+        profileId: z.string().nullable().optional(),
         repoPath: z.string().optional(),
         repoUrl: repoUrlSchema.optional(),
         autoPush: z.boolean().optional(),
@@ -261,6 +265,7 @@ app.register(async (api) => {
       notes: [],
       media: audio && agent.role === 'executor' ? { voice: el.voiceName || el.voiceId, maxChars: el.maxCharsPerRequest, ext: audioFormatInfo(el.outputFormat).ext } : undefined,
       audioAvailable: audio,
+      context: store.agentContext(p.id, agent.name),
     });
   });
 
@@ -363,6 +368,9 @@ app.register(async (api) => {
     return { ok: true };
   });
 
+  // ---- profiles & knowledge base
+  registerProfileRoutes(api, store, PROFILE_DIR);
+
   // ---- artifacts
   api.get('/projects/:id/artifacts', async (req) => {
     const q = z.object({ type: z.enum(ARTIFACT_TYPES).optional(), taskId: z.string().optional() }).parse(req.query ?? {});
@@ -371,6 +379,11 @@ app.register(async (api) => {
   });
 
   api.get('/runner/settings', async () => store.getSettingsRaw());
+  /** Profile + relevant knowledge + current tasks for one agent turn (built fresh every turn). */
+  api.get('/runner/projects/:id/context/:agent', async (req) => {
+    const p = req.params as any;
+    return store.agentContext(p.id, p.agent);
+  });
 
   // Runner → hub: answer to an artifact.ingest request.
   api.post('/runner/requests/:id', async (req) => {
@@ -379,7 +392,7 @@ app.register(async (api) => {
         ok: z.boolean(),
         error: z.string().optional(),
         result: z
-          .object({ path: z.string(), snapshotPath: z.string(), mime: z.string(), size: z.number().int().min(0), sha256: z.string().regex(SHA_RE), storedOnHub: z.boolean() })
+          .record(z.string(), z.unknown())
           .optional(),
       })
       .parse(req.body);
@@ -493,6 +506,8 @@ app.register(async (api) => {
   });
 }, { prefix: '/api' });
 
+registerProfileFileDownload(app, store, PROFILE_DIR, (req) => !!ADMIN_TOKEN && safeEq(bearer(req), ADMIN_TOKEN));
+
 // Artifact version download. ?token= because <a href> cannot send headers; ?download=1 forces "save as".
 app.get('/artifacts/:id/versions/:version/file', async (req, reply) => {
   if (!ADMIN_TOKEN || !safeEq(bearer(req), ADMIN_TOKEN)) return reply.code(401).send({ error: 'unauthorized' });
@@ -536,6 +551,12 @@ app.post('/mcp', async (req, reply) => {
   if (!agent) return reply.code(401).send({ jsonrpc: '2.0', error: { code: -32001, message: 'invalid agent token' }, id: null });
   const server = buildMcpServer(store, agent, {
     ingest: (projectId, path) => runnerRpc.ingest(projectId, path),
+    fetchReference: (req) => runnerRpc.fetchReference(req),
+    readProfileFileText: async (file, max) => {
+      const p = join(PROFILE_DIR, file.profileId, file.sha256);
+      if (!existsSync(p) || file.size > max) return null;
+      return (await readFile(p)).toString('utf8');
+    },
     readBlobText: async (projectId, sha256, max) => {
       const file = join(ARTIFACT_DIR, projectId, sha256);
       if (!existsSync(file)) return null;

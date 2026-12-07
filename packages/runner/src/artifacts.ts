@@ -99,6 +99,51 @@ export async function ingestFile(workdir: string, rawPath: string, hub: HubBlobA
   return { path: rel, snapshotPath: snapshotRel, mime: guessMime(rel), size, sha256: sha, storedOnHub };
 }
 
+/**
+ * Download a profile reference file into <dir>/.agent-hub/references/ (read-only, git-ignored),
+ * verifying its sha256. Returns the path relative to `dir`.
+ */
+export async function downloadReference(
+  dir: string,
+  name: string,
+  sha256: string,
+  open: () => Promise<ReadableStream<Uint8Array>>,
+): Promise<{ path: string; size: number }> {
+  const root = await realpath(dir);
+  await ensureInternalDir(root);
+  const refDir = join(root, INTERNAL_DIR, 'references');
+  await mkdir(refDir, { recursive: true });
+  const fileName = `${sha256.slice(0, 16)}-${basename(name).replace(/[^\w.\-]/g, '_')}`;
+  const rel = `${INTERNAL_DIR}/references/${fileName}`;
+  const final = join(refDir, fileName);
+  if (existsSync(final)) return { path: rel, size: (await lstat(final)).size };
+  const tmp = join(refDir, `.incoming-${process.pid}-${Date.now()}`);
+  const hash = createHash('sha256');
+  let size = 0;
+  try {
+    const { createWriteStream } = await import('node:fs');
+    const { pipeline } = await import('node:stream/promises');
+    await pipeline(
+      Readable.fromWeb((await open()) as any),
+      async function* (src: AsyncIterable<Buffer>) {
+        for await (const chunk of src) {
+          size += chunk.length;
+          hash.update(chunk);
+          yield chunk;
+        }
+      },
+      createWriteStream(tmp),
+    );
+    if (hash.digest('hex') !== sha256) throw new Error('контрольная сумма референса не совпала');
+    await rename(tmp, final);
+    await chmod(final, 0o444).catch(() => {});
+    return { path: rel, size };
+  } catch (e) {
+    await rm(tmp, { force: true });
+    throw e;
+  }
+}
+
 /** Streamed upload body for fetch (no buffering of large files). */
 export function fileBody(path: string): ReadableStream {
   return Readable.toWeb(createReadStream(path)) as unknown as ReadableStream;

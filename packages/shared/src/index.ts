@@ -19,6 +19,8 @@ export interface Project {
   id: string;
   name: string;
   goal: string;
+  /** Reusable profile (instructions + knowledge base) shared by several projects; null = none. */
+  profileId: string | null;
   /** Set at creation, never changes. Existing projects are 'development'. */
   kind: ProjectKind;
   /**
@@ -152,7 +154,8 @@ export interface Message {
   createdAt: string;
 }
 
-export type ApprovalKind = 'task' | 'merge' | 'question' | 'escalation';
+/** knowledge: an agent-proposed knowledge-base rule waiting for the user's approval. */
+export type ApprovalKind = 'task' | 'merge' | 'question' | 'escalation' | 'knowledge';
 
 export interface Approval {
   id: string;
@@ -167,6 +170,8 @@ export interface Approval {
   response: string;
   /** Artifact versions this decision is about (production acceptance). */
   artifactVersions: ArtifactRef[];
+  /** knowledge approvals: the proposed knowledge-base version. */
+  kbVersionId: string | null;
   createdAt: string;
 }
 
@@ -396,6 +401,106 @@ export interface ArtifactIngestRequest {
   path: string;
 }
 
+// ------------------------------------------------- profiles & knowledge base
+
+export const KB_CATEGORIES = ['GUIDELINE', 'STANDARD', 'REFERENCE', 'DECISION', 'LESSON_LEARNED', 'TECHNICAL_RULE', 'QUALITY_RULE', 'OTHER'] as const;
+export type KbCategory = (typeof KB_CATEGORIES)[number];
+export const KB_STATUSES = ['DRAFT', 'ACTIVE', 'DEPRECATED'] as const;
+export type KbStatus = (typeof KB_STATUSES)[number];
+/** Who a rule applies to. */
+export type KbScope = 'all' | 'architect' | 'executor';
+
+/** Reusable, domain-agnostic project profile. */
+export interface Profile {
+  id: string;
+  name: string;
+  description: string;
+  generalInstructions: string;
+  architectInstructions: string;
+  executorInstructions: string;
+  technicalStandards: string;
+  qualityCriteria: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface KbSource {
+  projectId?: string;
+  taskId?: string;
+  reviewId?: string;
+  artifactId?: string;
+  version?: number;
+}
+
+/** One immutable version of a knowledge-base entry; only its status changes over time. */
+export interface KbVersion {
+  id: string;
+  entryId: string;
+  profileId: string;
+  version: number;
+  title: string;
+  body: string;
+  category: KbCategory;
+  scope: KbScope;
+  tags: string[];
+  status: KbStatus;
+  /** "human", "import" or the proposing agent's address. */
+  author: string;
+  origin: 'user' | 'import' | 'agent';
+  note: string;
+  /** Proposals: why the rule is needed. */
+  rationale: string;
+  sources: KbSource[];
+  /** Project an agent proposal came from. */
+  projectId: string | null;
+  createdAt: string;
+}
+
+export interface KbEntry {
+  id: string;
+  profileId: string;
+  /** Always included in agent prompts (critical rules), regardless of relevance. */
+  alwaysInclude: boolean;
+  createdAt: string;
+  /** Newest first. */
+  versions: KbVersion[];
+  /** The ACTIVE version, if any — the only one agents may use. */
+  active: KbVersion | null;
+}
+
+export interface ProfileFile {
+  id: string;
+  profileId: string;
+  entryId: string | null;
+  name: string;
+  description: string;
+  mime: string;
+  size: number;
+  sha256: string;
+  createdAt: string;
+}
+
+/** Profile/knowledge context the hub prepares for one agent turn. */
+export interface AgentContextBundle {
+  profile: Pick<Profile, 'id' | 'name' | 'generalInstructions' | 'architectInstructions' | 'executorInstructions' | 'technicalStandards' | 'qualityCriteria'> | null;
+  /** Selected ACTIVE entries, full text (always-include + most relevant). */
+  knowledge: { id: string; title: string; category: KbCategory; scope: KbScope; body: string }[];
+  /** Other ACTIVE entries, titles only — readable with kb_get. */
+  knowledgeIndex: { id: string; title: string; category: KbCategory }[];
+  knowledgeTotal: number;
+  /** Open tasks relevant to this agent (requirements of the current work). */
+  tasks: { id: string; title: string; status: TaskStatus; description: string; reviewNotes: string }[];
+}
+
+export interface ReferenceFetchRequest {
+  requestId: string;
+  projectId: string;
+  agent: string;
+  fileId: string;
+  name: string;
+  sha256: string;
+}
+
 export interface ArtifactIngestResult {
   path: string;
   snapshotPath: string;
@@ -476,6 +581,9 @@ export type HubEvent =
   | { type: 'artifact.updated'; projectId: string; artifact: Artifact }
   /** Runner instruction: read, hash, snapshot and upload a file from the project directory. */
   | { type: 'artifact.ingest'; projectId: string; request: ArtifactIngestRequest }
+  /** Runner instruction: download a profile reference file into the agent's working directory. */
+  | { type: 'reference.fetch'; projectId: string; request: ReferenceFetchRequest }
+  | { type: 'knowledge.updated'; profileId: string }
   /** Runner instruction: make sure the repo exists (clone it) and report. */
   | { type: 'project.prepare'; projectId: string }
   /** Runner instruction: fetch/fast-forward base from origin, optionally push. */

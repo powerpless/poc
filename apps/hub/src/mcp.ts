@@ -2,6 +2,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import {
   ARTIFACT_TYPES,
+  KB_CATEGORIES,
   HUMAN,
   agentBranch,
   guessArtifactType,
@@ -12,7 +13,10 @@ import {
   type ArtifactIngestResult,
   type ArtifactRef,
   type ArtifactVersion,
+  type KbVersion,
   type Message,
+  type ProfileFile,
+  type ReferenceFetchRequest,
   type Task,
 } from '@agent-hub/shared';
 import type { Store } from './store.ts';
@@ -37,6 +41,10 @@ export interface McpServices {
   ingest: (projectId: string, path: string) => Promise<ArtifactIngestResult>;
   /** Text of a stored blob if it exists and is at most `max` bytes. */
   readBlobText: (projectId: string, sha256: string, max: number) => Promise<string | null>;
+  /** Ask the runner to copy a profile reference file into the agent's working directory. */
+  fetchReference: (req: Omit<ReferenceFetchRequest, 'requestId'>) => Promise<{ path: string; size: number }>;
+  /** Text of a small reference file stored on the hub. */
+  readProfileFileText: (file: ProfileFile, max: number) => Promise<string | null>;
 }
 
 const kb = (n: number) => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / 1024 / 1024).toFixed(1)} MB`);
@@ -62,6 +70,8 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
     }
   };
   const isArchitect = agent.role === 'architect';
+  /** Current role (may have changed since the token was issued). */
+  const agentRole = () => store.getAgent(pid, agent.name).role;
 
   server.registerTool(
     'get_context',
@@ -91,7 +101,166 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
                 `Your git branch: ${agentBranch(agent.name)}`,
               ].join('\n'),
           `Tasks:\n${s.tasks.map(fmtTask).join('\n') || '(none)'}`,
-        ].join('\n\n');
+          profileContext(me.role),
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+      }),
+  );
+
+  /** Profile + knowledge summary for get_context (the full selection is in the turn prompt). */
+  function profileContext(role: Agent['role']): string {
+    const p = store.getProject(pid);
+    if (!p.profileId) return 'Profile: none (no knowledge base for this project).';
+    const pr = store.kb.getProfile(p.profileId);
+    const actives = store.kb.activeVersions(p.profileId, role);
+    const always = store.kb.listEntries(p.profileId).filter((e) => e.alwaysInclude && e.active && actives.some((a) => a.v.entryId === e.id));
+    const roleText = role === 'architect' ? pr.architectInstructions : pr.executorInstructions;
+    return [
+      `Profile: "${pr.name}"${pr.description ? ` — ${pr.description}` : ''}`,
+      roleText.trim() && `Profile instructions for the ${role}:\n${roleText.trim()}`,
+      pr.generalInstructions.trim() && `Profile general instructions:\n${pr.generalInstructions.trim()}`,
+      pr.technicalStandards.trim() && `Technical standards:\n${pr.technicalStandards.trim()}`,
+      pr.qualityCriteria.trim() && `Quality criteria:\n${pr.qualityCriteria.trim()}`,
+      `Knowledge base: ${actives.length} active rule(s) for your role${always.length ? `; always apply: ${always.map((e) => `[${e.id}] ${e.active!.title}`).join(', ')}` : ''}. Use kb_search / kb_list / kb_get to read them.`,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+  }
+
+  // ------------------------------------------------------------ knowledge
+  // Read tools return only ACTIVE entries of this project's own profile (isolation between profiles).
+  // Agents can propose rules (DRAFT, needs the user's approval) but never change approved ones.
+
+  const kbCategory = z.enum(KB_CATEGORIES);
+  const fmtEntryLine = (v: KbVersion) => `[${v.entryId}] ${v.title} (${v.category}${v.scope !== 'all' ? `, ${v.scope}` : ''}, v${v.version})`;
+
+  server.registerTool(
+    'kb_search',
+    {
+      description: "Search the project profile's knowledge base (active, approved entries only) by words. Returns ids, titles and snippets — read full text with kb_get.",
+      inputSchema: { query: z.string().min(1).max(500), category: kbCategory.optional(), limit: z.number().int().min(1).max(30).optional() },
+    },
+    ({ query, category, limit }) =>
+      guard(() => {
+        const hits = store.kb.search(store.profileOf(pid), query, { category, role: agentRole(), limit: limit ?? 10 });
+        return hits.map(({ v }) => `${fmtEntryLine(v)}\n  ${v.body.replace(/\s+/g, ' ').slice(0, 240)}`).join('\n') || '(nothing found)';
+      }),
+  );
+
+  server.registerTool(
+    'kb_list',
+    {
+      description: 'List active knowledge-base entries of the project profile (titles), optionally by category, plus the profile reference files.',
+      inputSchema: { category: kbCategory.optional() },
+    },
+    ({ category }) =>
+      guard(() => {
+        const profileId = store.profileOf(pid);
+        const list = store.kb.activeVersions(profileId, agentRole()).filter(({ v }) => !category || v.category === category);
+        const files = store.kb.listFiles(profileId);
+        return [
+          list.map(({ v, always }) => `${fmtEntryLine(v)}${always ? ' · always apply' : ''}`).join('\n') || '(no active entries)',
+          files.length ? `Reference files (kb_fetch_reference):\n${files.map((f) => `- ${f.id}: ${f.name} (${f.mime}, ${f.size} B)${f.description ? ` — ${f.description}` : ''}`).join('\n')}` : '',
+        ]
+          .filter(Boolean)
+          .join('\n\n');
+      }),
+  );
+
+  server.registerTool(
+    'kb_get',
+    {
+      description: 'Full text of one knowledge-base entry (its ACTIVE version). Drafts and deprecated versions are not available to agents.',
+      inputSchema: { entryId: z.string() },
+    },
+    ({ entryId }) =>
+      guard(() => {
+        const profileId = store.profileOf(pid);
+        let e;
+        try {
+          e = store.kb.getEntry(entryId);
+        } catch {
+          throw new Error('entry not found');
+        }
+        if (e.profileId !== profileId) throw new Error('entry not found'); // other profiles are invisible
+        if (!e.active) throw new Error('this entry has no active (approved) version — it must not be used');
+        const v = e.active;
+        if (v.scope !== 'all' && v.scope !== agentRole()) throw new Error(`this entry applies to the ${v.scope} only`);
+        const files = store.kb.listFiles(profileId).filter((f) => f.entryId === e.id);
+        return `${fmtEntryLine(v)}${v.tags.length ? `\ntags: ${v.tags.join(', ')}` : ''}\n\n${v.body}${files.length ? `\n\nAttached reference files: ${files.map((f) => `${f.id} (${f.name})`).join(', ')}` : ''}`;
+      }),
+  );
+
+  server.registerTool(
+    'kb_fetch_reference',
+    {
+      description:
+        'Make a profile reference file available to you: the runner copies it into .agent-hub/references/ in your working directory (read-only, never committed). Small text files are also returned inline.',
+      inputSchema: { fileId: z.string() },
+    },
+    ({ fileId }) =>
+      guard(async () => {
+        const profileId = store.profileOf(pid);
+        let f;
+        try {
+          f = store.kb.getFile(fileId);
+        } catch {
+          throw new Error('reference file not found');
+        }
+        if (f.profileId !== profileId) throw new Error('reference file not found');
+        const r = await services.fetchReference({ projectId: pid, agent: agent.name, fileId: f.id, name: f.name, sha256: f.sha256 });
+        const text = isTextMime(f.mime) ? await services.readProfileFileText(f, TEXT_INLINE_MAX) : null;
+        return `Saved to ${r.path} (${r.size} B, ${f.mime}).${text !== null ? `\n\ncontent:\n${text}` : ''}`;
+      }),
+  );
+
+  server.registerTool(
+    'review_insights',
+    {
+      description:
+        'Recurring findings from past structured reviews (required changes of CHANGES_REQUESTED reviews, across projects sharing this profile), grouped by similarity with counts and source ids. Use it to spot problems worth a rule.',
+    },
+    () =>
+      guard(() => {
+        const groups = store.reviewInsights(pid);
+        if (!groups.length) return '(no review findings yet)';
+        return groups
+          .slice(0, 15)
+          .map(
+            (g, i) =>
+              `${i + 1}. ×${g.count} in ${g.tasks} task(s): ${g.examples.join(' | ')}\n   sources: ${g.sources
+                .slice(0, 8)
+                .map((s) => `task ${s.taskId} / review ${s.reviewId}${s.projectId !== pid ? ` (project ${s.projectId})` : ''}`)
+                .join('; ')}`,
+          )
+          .join('\n');
+      }),
+  );
+
+  server.registerTool(
+    'kb_propose_rule',
+    {
+      description:
+        'Propose a new knowledge-base rule (or a new version of an existing entry via entryId) based on recurring review findings, mistakes or approved decisions. It is saved as a DRAFT and takes effect only after the user approves it. Sources from this project are required.',
+      inputSchema: {
+        title: z.string().min(3).max(200),
+        rule: z.string().min(10).max(5000).describe('The rule itself, phrased as an actionable instruction'),
+        rationale: z.string().min(10).max(3000).describe('Why: the recurring problem or decision it is based on'),
+        category: kbCategory,
+        scope: z.enum(['all', 'architect', 'executor']).describe('Who it applies to'),
+        tags: z.array(z.string().min(1).max(40)).max(10).optional(),
+        entryId: z.string().optional().describe('Existing entry to amend (creates a new version)'),
+        sources: z
+          .array(z.object({ taskId: z.string().optional(), reviewId: z.string().optional(), artifactId: z.string().optional(), version: z.number().int().min(1).optional() }))
+          .min(1)
+          .max(20),
+      },
+    },
+    (a) =>
+      guard(() => {
+        const v = store.proposeRule(pid, agent.name, { ...a, tags: a.tags ?? [] });
+        return `Proposal saved as DRAFT ${v.entryId} v${v.version}. It is not in effect until the user approves it.`;
       }),
   );
 

@@ -58,6 +58,29 @@ export class Api {
     );
   }
 
+  profileFileUrl(id: string, download = false) {
+    return this.url(`/profile-files/${encodeURIComponent(id)}?token=${encodeURIComponent(this.auth.token)}${download ? '&download=1' : ''}`);
+  }
+
+  /** Raw binary upload (streamed by the hub, never base64). */
+  async upload<T = any>(path: string, file: Blob): Promise<T> {
+    const r = await fetch(this.url(path), {
+      method: 'POST',
+      headers: { authorization: `Bearer ${this.auth.token}`, 'content-type': 'application/octet-stream' },
+      body: file,
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    return j as T;
+  }
+
+  /** GET returning the raw response (downloads such as profile exports). */
+  async raw(path: string): Promise<Response> {
+    const r = await fetch(this.url(path), { headers: { authorization: `Bearer ${this.auth.token}` } });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    return r;
+  }
+
   get = <T = any>(p: string) => this.req<T>('GET', p);
   post = <T = any>(p: string, b: unknown = {}) => this.req<T>('POST', p, b);
   patch = <T = any>(p: string, b: unknown) => this.req<T>('PATCH', p, b);

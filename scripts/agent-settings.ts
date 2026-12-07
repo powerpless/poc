@@ -113,15 +113,15 @@ try {
   assert(saved.displayName === 'Алиса' && saved.model === 'gpt-6-sol' && saved.name === 'gpt', 'settings saved, address unchanged');
   prev = await api('GET', `${P}/agents/gpt/prompt`);
   assert(prev.full.includes('Пиши все сообщения на русском языке.') && prev.full.includes('Следи за безопасностью.') && !prev.full.includes(DEFAULT_RESPONSIBILITIES.architect), 'prompt uses saved responsibilities and instructions');
-  assert(prev.full.indexOf('=== SYSTEM PROTOCOL') < prev.full.indexOf('=== RESPONSIBILITIES') && prev.full.indexOf('=== RESPONSIBILITIES') < prev.full.indexOf('=== ADDITIONAL INSTRUCTIONS'), 'mandatory protocol first, user sections after');
-  assert(prev.full.includes('follow the SYSTEM PROTOCOL'), 'precedence note present');
+  assert(prev.full.indexOf('=== SYSTEM PROTOCOL') < prev.full.indexOf('=== AGENT SETTINGS: RESPONSIBILITIES') && prev.full.indexOf('=== AGENT SETTINGS: RESPONSIBILITIES') < prev.full.indexOf('=== AGENT SETTINGS: ADDITIONAL INSTRUCTIONS'), 'mandatory protocol first, user sections after');
+  assert(prev.full.includes('=== INSTRUCTION PRIORITY') && prev.full.includes('1. SYSTEM PROTOCOL'), 'precedence (priority section) present');
   assert(prev.system.replace('"Алиса" — your hub address is "gpt"', '"gpt"') === defaultSystem, 'system protocol unchanged by user edits (except the name)');
   assert(prev.system.includes('create_task') && prev.system.includes('review_task'), 'mandatory MCP instructions survive edits');
 
   // ---- empty responsibilities = explicitly none; instructions clearing
   await api('PATCH', `${P}/agents/claude`, { responsibilities: '', instructions: '  ' });
   const cprev = await api('GET', `${P}/agents/claude/prompt`);
-  assert(!cprev.full.includes('=== RESPONSIBILITIES') && cprev.system.includes('submit_for_review'), 'empty responsibilities omitted, protocol kept');
+  assert(!cprev.full.includes('=== AGENT SETTINGS: RESPONSIBILITIES') && cprev.system.includes('submit_for_review'), 'empty responsibilities omitted, protocol kept');
 
   // ---- validation
   assert((await call('PATCH', `${P}/agents/gpt`, { model: 'bad model; rm -rf' })).status === 400, 'invalid model id rejected');

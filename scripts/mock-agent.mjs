@@ -15,10 +15,15 @@ const cwd = process.cwd();
 const actions = [];
 let id = 0;
 
-// Drain the prompt (the runner pipes it to stdin).
+// Read the prompt (the runner pipes it to stdin); tests may ask to keep it.
+let prompt = '';
 try {
-  readFileSync(0);
+  prompt = readFileSync(0, 'utf8');
 } catch {}
+if (process.env.MOCK_PROMPT_DIR) {
+  mkdirSync(process.env.MOCK_PROMPT_DIR, { recursive: true });
+  writeFileSync(join(process.env.MOCK_PROMPT_DIR, `${process.env.AGENT_HUB_PROJECT_ID}-${AGENT}-${Date.now()}.txt`), prompt);
+}
 
 async function tool(name, args = {}) {
   const r = await fetch(URL, {

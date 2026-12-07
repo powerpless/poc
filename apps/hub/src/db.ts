@@ -142,6 +142,62 @@ export function openDb(path: string): DatabaseSync {
     );
     CREATE INDEX IF NOT EXISTS reviews_task ON reviews(project_id, task_id);
 
+    -- Reusable project profiles (domain-agnostic instructions + knowledge base).
+    CREATE TABLE IF NOT EXISTS profiles (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      general_instructions TEXT NOT NULL DEFAULT '',
+      architect_instructions TEXT NOT NULL DEFAULT '',
+      executor_instructions TEXT NOT NULL DEFAULT '',
+      technical_standards TEXT NOT NULL DEFAULT '',
+      quality_criteria TEXT NOT NULL DEFAULT '',
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS kb_entries (
+      id TEXT PRIMARY KEY,
+      profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+      always_include INTEGER NOT NULL DEFAULT 0,
+      created_at TEXT NOT NULL
+    );
+
+    -- Content is immutable per version; only status moves DRAFT → ACTIVE → DEPRECATED.
+    CREATE TABLE IF NOT EXISTS kb_versions (
+      id TEXT PRIMARY KEY,
+      entry_id TEXT NOT NULL REFERENCES kb_entries(id) ON DELETE CASCADE,
+      profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+      version INTEGER NOT NULL,
+      title TEXT NOT NULL,
+      body TEXT NOT NULL,
+      category TEXT NOT NULL,
+      scope TEXT NOT NULL DEFAULT 'all',
+      tags TEXT NOT NULL DEFAULT '[]',
+      status TEXT NOT NULL,
+      author TEXT NOT NULL,
+      origin TEXT NOT NULL,
+      note TEXT NOT NULL DEFAULT '',
+      rationale TEXT NOT NULL DEFAULT '',
+      sources TEXT NOT NULL DEFAULT '[]',
+      project_id TEXT,
+      created_at TEXT NOT NULL,
+      UNIQUE(entry_id, version)
+    );
+    CREATE INDEX IF NOT EXISTS kb_versions_profile ON kb_versions(profile_id, status);
+
+    CREATE TABLE IF NOT EXISTS profile_files (
+      id TEXT PRIMARY KEY,
+      profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+      entry_id TEXT,
+      name TEXT NOT NULL,
+      description TEXT NOT NULL DEFAULT '',
+      mime TEXT NOT NULL,
+      size INTEGER NOT NULL,
+      sha256 TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS settings (
       key TEXT PRIMARY KEY,
       value TEXT NOT NULL
@@ -187,4 +243,7 @@ function migrate(db: DatabaseSync) {
   // Review cycle: submission counter (= review iteration) and why a task is paused.
   add('tasks', 'submissions', 'INTEGER NOT NULL DEFAULT 0');
   add('tasks', 'paused_reason', "TEXT NOT NULL DEFAULT ''");
+  // Profiles: a project may use one; knowledge approvals point at the proposed KB version.
+  add('projects', 'profile_id', 'TEXT');
+  add('approvals', 'kb_version_id', 'TEXT');
 }

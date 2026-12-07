@@ -22,6 +22,7 @@ import { SettingsView, type SettingsData } from './Settings.tsx';
 import { AgentSettings } from './AgentSettings.tsx';
 import { ArtifactsPanel, TYPE_LABEL } from './Artifacts.tsx';
 import { ReviewHistory, reviewState } from './Reviews.tsx';
+import { ProfilesView } from './Profiles.tsx';
 
 const AUTONOMY_INFO: Record<Autonomy, string> = {
   manual: 'Каждую задачу и каждое слияние / приёмку результата одобряете вы',
@@ -87,10 +88,12 @@ function Login({ onLogin }: { onLogin: (a: Auth) => void }) {
 function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
   const api = useMemo(() => new Api(auth), [auth]);
   const [projects, setProjects] = useState<Project[]>([]);
-  const [selected, setSelected] = useState<string | null>(() => (location.hash && location.hash !== '#settings' ? location.hash.slice(1) : null));
+  const [selected, setSelected] = useState<string | null>(() => (location.hash && !['#settings', '#profiles'].includes(location.hash) ? location.hash.slice(1) : null));
   const [state, setState] = useState<ProjectState | null>(null);
   const [online, setOnline] = useState(false);
-  const [view, setView] = useState<'project' | 'new' | 'settings'>(() => (location.hash === '#settings' ? 'settings' : 'project'));
+  const [view, setView] = useState<'project' | 'new' | 'settings' | 'profiles'>(() => (location.hash === '#settings' ? 'settings' : location.hash === '#profiles' ? 'profiles' : 'project'));
+  /** Bumped on knowledge.updated events so the profiles view reloads. */
+  const [kbVersion, setKbVersion] = useState(0);
   const creating = view === 'new';
   const setCreating = (v: boolean) => setView(v ? 'new' : 'project');
   const [settingsData, setSettingsData] = useState<SettingsData | null>(null);
@@ -117,10 +120,10 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
     loadSettings();
   }, [loadSettings]);
   useEffect(() => {
-    if (view === 'settings') location.hash = 'settings';
+    if (view === 'settings' || view === 'profiles') location.hash = view;
   }, [view]);
   useEffect(() => {
-    if (view !== 'settings') location.hash = selected ?? '';
+    if (view !== 'settings' && view !== 'profiles') location.hash = selected ?? '';
     setState(null);
     loadState();
   }, [selected, loadState]);
@@ -132,6 +135,7 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
       (e) => {
         if (e.type === 'hello') return;
         if (e.type === 'runner.status') setSettingsData((d) => (d ? { ...d, runner: e.status } : d));
+        if (e.type === 'knowledge.updated') setKbVersion((n) => n + 1);
         if (e.type === 'settings.updated') setSettingsData((d) => (d ? { ...d, settings: e.settings } : d));
         if (e.type === 'project.updated') loadProjects();
         if (e.type === 'project.deleted') {
@@ -199,6 +203,9 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
             </div>
           ))}
         </nav>
+        <button className={`ghost nav-settings ${view === 'profiles' ? 'active' : ''}`} onClick={() => setView('profiles')}>
+          📚 Профили
+        </button>
         <button className={`ghost nav-settings ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}>
           ⚙ Настройки
           {settingsData && !settingsData.runner.online && <span className="warn-dot" title="Runner не подключён" />}
@@ -213,7 +220,9 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
             {error}
           </div>
         )}
-        {view === 'settings' ? (
+        {view === 'profiles' ? (
+          <ProfilesView api={api} refreshKey={kbVersion} onOpenProject={(id) => (setView('project'), setSelected(id))} />
+        ) : view === 'settings' ? (
           <SettingsView api={api} data={settingsData} reload={loadSettings} />
         ) : creating ? (
           <NewProject
@@ -243,6 +252,32 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
 
 // ------------------------------------------------------------- new project
 
+/** Profile picker (reusable instructions + knowledge base). */
+function ProfileSelect({ api, value, onChange, compact }: { api: Api; value: string; onChange: (id: string) => void; compact?: boolean }) {
+  const [list, setList] = useState<{ id: string; name: string; activeCount: number }[]>([]);
+  useEffect(() => {
+    api.get('/api/profiles').then(setList).catch(() => {});
+  }, [api]);
+  const select = (
+    <select value={value} onChange={(e) => onChange(e.target.value)} title="Профиль проекта">
+      <option value="">{compact ? 'Без профиля' : '— без профиля —'}</option>
+      {list.map((p) => (
+        <option key={p.id} value={p.id}>
+          {compact ? `📚 ${p.name}` : `${p.name} (действующих правил: ${p.activeCount})`}
+        </option>
+      ))}
+    </select>
+  );
+  if (compact) return select;
+  return (
+    <label>
+      Профиль проекта
+      {select}
+      <span className="muted small">Общие инструкции, стандарты, критерии качества и база знаний. Профили создаются в разделе «📚 Профили».</span>
+    </label>
+  );
+}
+
 function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: string) => void; onCancel: () => void }) {
   const [f, setF] = useState({
     name: '',
@@ -252,6 +287,7 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
     autoPush: false,
     baseBranch: 'main',
     autonomy: 'review' as Autonomy,
+    profileId: '',
     architect: 'codex',
     executor: 'claude',
     maxRuns: 60,
@@ -268,6 +304,7 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
       const s = await api.post<ProjectState>('/api/projects', {
         ...f,
         kind,
+        profileId: f.profileId || null,
         repoPath: source === 'local' ? f.repoPath.trim() : '',
         repoUrl: kind === 'development' && source === 'clone' ? f.repoUrl.trim() : '',
         autoPush: kind === 'development' && source === 'clone' && f.autoPush,
@@ -395,6 +432,7 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
         </div>
           </>
       )}
+      <ProfileSelect api={api} value={f.profileId} onChange={(profileId) => setF({ ...f, profileId })} />
       <div className="row">
         <label>
           Архитектор
@@ -487,6 +525,7 @@ function ProjectView({
           </div>
         </div>
         <div className="controls">
+          <ProfileSelect api={api} compact value={p.profileId ?? ''} onChange={(profileId) => act(() => api.patch(base, { profileId: profileId || null }))} />
           <label className="limit" title="Сколько раз подряд архитектор может вернуть задачу на исправление, прежде чем она будет приостановлена до вашего решения">
             <span className="small muted">Циклов исправлений</span>
             <input
@@ -671,7 +710,7 @@ function ApprovalCard({
   onResolve: (d: 'approved' | 'rejected', r: string) => void;
 }) {
   const [resp, setResp] = useState('');
-  const kind = { task: 'Новая задача', merge: production ? 'Приёмка результата' : 'Слияние', question: 'Вопрос', escalation: 'Эскалация' }[a.kind];
+  const kind = { task: 'Новая задача', merge: production ? 'Приёмка результата' : 'Слияние', question: 'Вопрос', escalation: 'Эскалация', knowledge: 'Правило базы знаний' }[a.kind];
   return (
     <div className="approval card">
       <div className="small muted">

@@ -1,3 +1,4 @@
+import { KnowledgeBase, tokens as kbTokens } from './knowledge.ts';
 import { ArtifactRegistry } from './artifacts.ts';
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
@@ -7,6 +8,12 @@ import {
   normalizeProjectRelPath,
   type ProjectKind,
   type ArtifactRef,
+  type AgentContextBundle,
+  type KbCategory,
+  type KbScope,
+  type KbSource,
+  type KbStatus,
+  type KbVersion,
   type Review,
   type ReviewComment,
   type ReviewDecision,
@@ -66,6 +73,12 @@ const fmtReviewNotes = (r: Review) =>
     .filter(Boolean)
     .join('\n');
 
+const jaccard = (a: Set<string>, b: Set<string>) => {
+  if (!a.size || !b.size) return 0;
+  let inter = 0;
+  for (const x of a) if (b.has(x)) inter++;
+  return inter / (a.size + b.size - inter);
+};
 const parseRefs = (v: unknown): ArtifactRef[] => {
   try {
     const a = JSON.parse(String(v ?? '[]'));
@@ -102,6 +115,7 @@ const toProject = (r: Row): Project => ({
   id: r.id,
   name: r.name,
   goal: r.goal,
+  profileId: r.profile_id ?? null,
   kind: r.kind ?? 'development',
   repoPath: r.repo_path,
   repoUrl: r.repo_url ?? '',
@@ -193,6 +207,7 @@ const toApproval = (r: Row): Approval => ({
   details: r.details,
   status: r.status,
   response: r.response,
+  kbVersionId: r.kb_version_id ?? null,
   artifactVersions: parseRefs(r.artifact_versions),
   createdAt: r.created_at,
 });
@@ -212,6 +227,7 @@ export interface CreateProjectInput {
   goal?: string;
   repoPath?: string;
   kind?: ProjectKind;
+  profileId?: string | null;
   repoUrl?: string;
   autoPush?: boolean;
   baseBranch?: string;
@@ -227,9 +243,12 @@ export class Store {
 
   /** Artifact registry (production projects). */
   readonly artifacts: ArtifactRegistry;
+  /** Project profiles & knowledge base. */
+  readonly kb: KnowledgeBase;
 
   constructor(private db: DatabaseSync) {
     this.artifacts = new ArtifactRegistry(db, (e) => this.emit(e));
+    this.kb = new KnowledgeBase(db, (e) => this.emit(e));
   }
 
   on(fn: (e: HubEvent) => void) {
@@ -255,17 +274,19 @@ export class Store {
   createProject(input: CreateProjectInput): ProjectState {
     if (input.kind === 'production' && input.repoUrl) throw new HubError('production-проект не клонируется из git: укажите рабочую папку');
     if (input.repoPath) this.assertDirIsolated(input.repoPath, null);
+    if (input.profileId) this.kb.getProfile(input.profileId);
     const id = shortId('p');
     this.db
       .prepare(
-        `INSERT INTO projects (id, name, goal, kind, repo_path, repo_url, auto_push, base_branch, autonomy, status, max_runs, max_iterations, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'paused', ?, ?, ?)`,
+        `INSERT INTO projects (id, name, goal, kind, profile_id, repo_path, repo_url, auto_push, base_branch, autonomy, status, max_runs, max_iterations, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'paused', ?, ?, ?)`,
       )
       .run(
         id,
         input.name,
         input.goal ?? '',
         input.kind ?? 'development',
+        input.profileId ?? null,
         input.repoPath ?? '',
         input.repoUrl ?? '',
         input.autoPush ? 1 : 0,
@@ -287,13 +308,15 @@ export class Store {
 
   updateProject(
     id: string,
-    patch: Partial<Pick<Project, 'name' | 'goal' | 'repoPath' | 'repoUrl' | 'autoPush' | 'baseBranch' | 'autonomy' | 'status' | 'maxRuns' | 'maxIterations'>>,
+    patch: Partial<Pick<Project, 'name' | 'goal' | 'profileId' | 'repoPath' | 'repoUrl' | 'autoPush' | 'baseBranch' | 'autonomy' | 'status' | 'maxRuns' | 'maxIterations'>>,
   ): Project {
     const before = this.getProject(id);
     if (patch.repoPath) this.assertDirIsolated(patch.repoPath, id);
+    if (patch.profileId) this.kb.getProfile(patch.profileId);
     const cols: Record<string, string> = {
       name: 'name',
       goal: 'goal',
+      profileId: 'profile_id',
       repoPath: 'repo_path',
       repoUrl: 'repo_url',
       autoPush: 'auto_push',
@@ -884,14 +907,15 @@ export class Store {
     title: string,
     details: string,
     artifactVersions: ArtifactRef[] = [],
+    kbVersionId: string | null = null,
   ): Approval {
     const id = shortId('ap');
     this.db
       .prepare(
-        `INSERT INTO approvals (id, project_id, kind, requested_by, task_id, title, details, status, artifact_versions, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?)`,
+        `INSERT INTO approvals (id, project_id, kind, requested_by, task_id, title, details, status, artifact_versions, kb_version_id, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`,
       )
-      .run(id, projectId, kind, requestedBy, taskId, title, details, JSON.stringify(artifactVersions), now());
+      .run(id, projectId, kind, requestedBy, taskId, title, details, JSON.stringify(artifactVersions), kbVersionId, now());
     const approval = this.getApproval(id);
     this.emit({ type: 'approval.updated', projectId, approval });
     return approval;
@@ -956,11 +980,156 @@ export class Store {
           this.postMessage(pid, HUMAN, this.architectOf(pid).name, `Cancelled "${task.title}" after repeated rejections.${response ? `\n${response}` : ''}`, task.id);
         }
         break;
+      case 'knowledge': {
+        if (!a.kbVersionId) break;
+        const v = this.kb.getVersion(a.kbVersionId);
+        if (v.status !== 'DRAFT') break; // already decided in the profile editor
+        this.kb.setStatus(v.id, ok ? 'ACTIVE' : 'DEPRECATED', ok ? 'approved by the user' : `rejected by the user${response ? `: ${response}` : ''}`);
+        const verdict = ok ? 'approved — it is now an active rule' : 'rejected';
+        this.postMessage(pid, SYSTEM, a.requestedBy, `Your knowledge-base proposal "${v.title}" was ${verdict}.${response ? `\n${response}` : ''}`, null, false);
+        break;
+      }
       case 'question':
         this.postMessage(pid, HUMAN, a.requestedBy, `Answer to "${a.title}":\n${response || (ok ? 'yes' : 'no')}`, a.taskId);
         break;
     }
     return approval;
+  }
+
+  // ---------------------------------------------------------- knowledge base
+
+  /** The profile of a project, or an error telling the agent there is none. */
+  profileOf(projectId: string): string {
+    const p = this.getProject(projectId);
+    if (!p.profileId) throw new HubError('this project has no profile — there is no knowledge base to use', 409);
+    return p.profileId;
+  }
+
+  /**
+   * An agent proposes a rule (new entry or a new version of an existing one). It is stored as a DRAFT and
+   * only takes effect after the user approves it (existing approvals flow, kind "knowledge").
+   * Sources must point at real tasks / reviews / artifacts of this project.
+   */
+  proposeRule(
+    projectId: string,
+    agent: string,
+    input: { entryId?: string; title: string; rule: string; rationale: string; category: KbCategory; scope: KbScope; tags?: string[]; sources: KbSource[] },
+  ): KbVersion {
+    const profileId = this.profileOf(projectId);
+    if (!input.sources.length) throw new HubError('a proposal needs at least one source (task, review or artifact) that motivates it');
+    const sources: KbSource[] = [];
+    for (const src of input.sources) {
+      if (src.taskId) this.getTask(projectId, src.taskId);
+      if (src.reviewId && !this.listReviews(projectId).some((r) => r.id === src.reviewId)) throw new HubError(`review ${src.reviewId} not found in this project`, 404);
+      if (src.artifactId) {
+        const a = this.artifacts.get(src.artifactId);
+        if (a.projectId !== projectId) throw new HubError(`artifact ${src.artifactId} belongs to another project`, 403);
+      }
+      sources.push({ ...src, projectId });
+    }
+    const pending = this.kb.proposals(profileId).filter((v) => v.projectId === projectId);
+    if (pending.length >= 10) throw new HubError('there are already 10 pending proposals from this project — wait for the user to decide', 429);
+    if (pending.some((v) => v.title.trim().toLowerCase() === input.title.trim().toLowerCase())) throw new HubError('a proposal with this title is already pending', 409);
+    const entryInput = {
+      title: input.title,
+      body: input.rule,
+      category: input.category,
+      scope: input.scope,
+      tags: input.tags ?? [],
+      status: 'DRAFT' as KbStatus,
+      rationale: input.rationale,
+      sources,
+      projectId,
+    };
+    let version: KbVersion;
+    if (input.entryId) {
+      const e = this.kb.getEntry(input.entryId);
+      if (e.profileId !== profileId) throw new HubError('knowledge entry not found', 404);
+      version = this.kb.addVersion(e.id, entryInput, agent, 'agent');
+    } else {
+      version = this.kb.createEntry(profileId, entryInput, agent, 'agent').versions[0];
+    }
+    const src = sources.map((x) => [x.taskId && `task ${x.taskId}`, x.reviewId && `review ${x.reviewId}`, x.artifactId && `artifact ${x.artifactId}${x.version ? ` v${x.version}` : ''}`].filter(Boolean).join(', ')).join('; ');
+    this.createApproval(
+      projectId,
+      'knowledge',
+      agent,
+      null,
+      `Knowledge rule: ${input.title}`,
+      `Category: ${input.category} · scope: ${input.scope}${input.entryId ? ` · new version of ${input.entryId}` : ''}\n\nRule:\n${input.rule}\n\nRationale:\n${input.rationale}\n\nSources: ${src}`,
+      [],
+      version.id,
+    );
+    this.postMessage(projectId, agent, HUMAN, `📚 Предложено правило для базы знаний: «${input.title}». Оно вступит в силу после вашего утверждения.`, null, false);
+    return version;
+  }
+
+  /** User decision in the profile editor; also closes the matching pending approval. */
+  setKbStatus(versionId: string, status: KbStatus, note?: string): KbVersion {
+    const v = this.kb.setStatus(versionId, status, note);
+    const rows = this.db.prepare("SELECT id, project_id FROM approvals WHERE kb_version_id = ? AND status = 'pending'").all(versionId) as { id: string; project_id: string }[];
+    for (const r of rows) {
+      this.db.prepare('UPDATE approvals SET status = ?, response = ? WHERE id = ?').run(status === 'ACTIVE' ? 'approved' : 'rejected', 'decided in the profile editor', r.id);
+      this.emit({ type: 'approval.updated', projectId: r.project_id, approval: this.getApproval(r.id) });
+    }
+    return v;
+  }
+
+  /** Context for one agent turn: profile instructions, relevant ACTIVE knowledge, current task requirements. */
+  agentContext(projectId: string, agentName: string): AgentContextBundle {
+    const p = this.getProject(projectId);
+    const agent = this.getAgent(projectId, agentName);
+    const all = this.listTasks(projectId);
+    const tasks = (
+      agent.role === 'executor'
+        ? all.filter((t) => t.assignee === agent.name && ['todo', 'in_progress', 'paused'].includes(t.status))
+        : all.filter((t) => ['review', 'todo', 'in_progress', 'paused', 'proposed'].includes(t.status))
+    ).map((t) => ({ id: t.id, title: t.title, status: t.status, description: t.description, reviewNotes: t.reviewNotes }));
+    if (!p.profileId) return { profile: null, knowledge: [], knowledgeIndex: [], knowledgeTotal: 0, tasks };
+    const pr = this.kb.getProfile(p.profileId);
+    const work = [p.goal, ...tasks.map((t) => `${t.title} ${t.description} ${t.reviewNotes}`)].join('\n');
+    return {
+      profile: {
+        id: pr.id,
+        name: pr.name,
+        generalInstructions: pr.generalInstructions,
+        architectInstructions: pr.architectInstructions,
+        executorInstructions: pr.executorInstructions,
+        technicalStandards: pr.technicalStandards,
+        qualityCriteria: pr.qualityCriteria,
+      },
+      ...this.kb.selectContext(p.profileId, agent.role, work),
+      tasks,
+    };
+  }
+
+  /**
+   * Recurring review findings, mined from the structured review history without any model call:
+   * required changes of CHANGES_REQUESTED reviews across all projects sharing this project's profile
+   * (only this project when it has none), grouped by word overlap.
+   */
+  reviewInsights(projectId: string) {
+    const p = this.getProject(projectId);
+    const projects = p.profileId ? this.listProjects().filter((x) => x.profileId === p.profileId) : [p];
+    const items: { text: string; reviewId: string; taskId: string; projectId: string; tokens: Set<string> }[] = [];
+    for (const pr of projects) {
+      for (const r of this.listReviews(pr.id)) {
+        if (r.decision !== 'CHANGES_REQUESTED') continue;
+        for (const c of r.requiredChanges) items.push({ text: c, reviewId: r.id, taskId: r.taskId, projectId: pr.id, tokens: new Set(kbTokens(c)) });
+      }
+    }
+    const groups: { examples: string[]; refs: KbSource[]; tokens: Set<string> }[] = [];
+    for (const it of items) {
+      const g = groups.find((x) => jaccard(x.tokens, it.tokens) >= 0.4);
+      if (g) {
+        g.examples.push(it.text);
+        g.refs.push({ projectId: it.projectId, taskId: it.taskId, reviewId: it.reviewId });
+        for (const t of it.tokens) g.tokens.add(t);
+      } else groups.push({ examples: [it.text], refs: [{ projectId: it.projectId, taskId: it.taskId, reviewId: it.reviewId }], tokens: new Set(it.tokens) });
+    }
+    return groups
+      .map((g) => ({ count: g.refs.length, tasks: new Set(g.refs.map((r) => r.taskId)).size, examples: [...new Set(g.examples)].slice(0, 5), sources: g.refs }))
+      .sort((a, b) => b.count - a.count);
   }
 
   // ---------------------------------------------------------------- settings

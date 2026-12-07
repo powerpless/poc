@@ -1,12 +1,13 @@
 // Agent prompt assembly. Shared by the runner (real turns) and the hub (preview in the UI).
 //
-// The prompt has three parts:
-//   1. SYSTEM PROTOCOL — mandatory, not editable: identity, hub MCP tools, task workflow for the role,
-//      inter-agent messaging, git/worktree rules, runner notes. Required for the team to function.
-//   2. RESPONSIBILITIES — editable per agent (defaults per role below).
-//   3. OPERATOR INSTRUCTIONS — editable per agent, free-form.
-// If 2/3 conflict with 1, the protocol wins — the prompt says so explicitly.
-import { HUMAN, agentBranch, agentLabel, type Agent, type Project, type ProjectKind, type Role } from './index.ts';
+// Sections, in priority order (1 = wins on conflict) — stated explicitly in the prompt:
+//   1. SYSTEM PROTOCOL — mandatory, not editable: identity, hub MCP tools, task workflow, messaging, git.
+//   2. CURRENT TASKS — requirements and acceptance criteria of the work at hand (+ review notes).
+//   3. PROJECT — the project's goal/requirements.
+//   4. AGENT SETTINGS — this agent's responsibilities and operator instructions (project level).
+//   5. PROFILE — reusable profile: role instructions, general instructions, standards, quality criteria.
+//   6. KNOWLEDGE BASE — ACTIVE (approved) rules of the profile, selected for relevance; the rest via kb_* tools.
+import { HUMAN, agentBranch, agentLabel, type Agent, type AgentContextBundle, type Project, type ProjectKind, type Role } from './index.ts';
 
 /** Default responsibilities for development projects (kept under this name for compatibility). */
 export const DEFAULT_RESPONSIBILITIES: Record<Role, string> = {
@@ -81,13 +82,61 @@ export interface PromptInput {
   audioAvailable?: boolean;
   /** production: whether the working directory is a git repository. */
   workdirIsGit?: boolean;
+  /** Profile, knowledge and current tasks prepared by the hub for this turn. */
+  context?: AgentContextBundle | null;
 }
 
 export interface AgentPrompt {
   system: string;
   responsibilities: string;
   instructions: string;
+  /** Profile section (empty without a profile). */
+  profile: string;
+  /** Knowledge-base section (empty without a profile / active rules). */
+  knowledge: string;
   full: string;
+}
+
+export const PRIORITY_TEXT = `=== INSTRUCTION PRIORITY ===
+When instructions conflict, follow the higher one (1 = highest):
+1. SYSTEM PROTOCOL (Agent Hub)
+2. CURRENT TASKS — requirements and acceptance criteria of the task at hand, and review notes on it
+3. PROJECT requirements
+4. AGENT SETTINGS for this project (responsibilities, operator instructions)
+5. PROFILE instructions (your role's instructions before the general ones), technical standards, quality criteria
+6. KNOWLEDGE BASE — active, approved rules
+Lower levels still apply wherever they do not conflict with higher ones.`;
+
+const KB_TOOLS_TEXT = `Knowledge base tools (hub): kb_search (find rules by words), kb_list, kb_get (full text of one entry) — they only return ACTIVE, user-approved entries of this project's profile; kb_fetch_reference copies a profile reference file into .agent-hub/references/ for you to read.
+Learning from experience: review_insights lists recurring required changes from past reviews. When a problem keeps recurring, or a decision proved right and should be kept, you may propose a rule with kb_propose_rule — concise rule, rationale, category, scope, and sources (task / review / artifact ids). Only well-founded proposals, at most one or two per turn, and only while doing your normal work. Proposals take effect only after the user approves them; you can never change approved rules yourself.`;
+
+function contextSections(c: AgentContextBundle, role: Role): { tasks: string; profile: string; knowledge: string } {
+  const tasks = c.tasks.length
+    ? `=== CURRENT TASKS (priority 2) ===\n` +
+      c.tasks
+        .map((t) => `- ${t.id} [${t.status}] ${t.title}${t.description ? `\n  Requirements: ${t.description.replace(/\n/g, '\n  ')}` : ''}${t.reviewNotes ? `\n  Latest review: ${t.reviewNotes.replace(/\n/g, '\n  ')}` : ''}`)
+        .join('\n')
+    : '';
+  let profile = '';
+  if (c.profile) {
+    const p = c.profile;
+    const roleText = role === 'architect' ? p.architectInstructions : p.executorInstructions;
+    const blocks = [
+      roleText.trim() && `Instructions for the ${role}:\n${roleText.trim()}`,
+      p.generalInstructions.trim() && `General instructions:\n${p.generalInstructions.trim()}`,
+      p.technicalStandards.trim() && `Technical standards:\n${p.technicalStandards.trim()}`,
+      p.qualityCriteria.trim() && `Quality criteria:\n${p.qualityCriteria.trim()}`,
+    ].filter(Boolean);
+    profile = `=== PROFILE "${p.name}" (priority 5) ===\n${blocks.join('\n\n') || '(no instructions in this profile)'}`;
+  }
+  let knowledge = '';
+  if (c.profile) {
+    const shown = c.knowledge.map((k) => `[${k.id}] ${k.title} (${k.category}${k.scope !== 'all' ? `, ${k.scope}` : ''})\n${k.body}`).join('\n\n');
+    const index = c.knowledgeIndex.length ? `\n\nOther active entries (read with kb_get when relevant):\n${c.knowledgeIndex.map((k) => `- [${k.id}] ${k.title} (${k.category})`).join('\n')}` : '';
+    const more = c.knowledgeTotal > c.knowledge.length + c.knowledgeIndex.length ? `\n(${c.knowledgeTotal} active entries in total — use kb_search for the rest.)` : '';
+    knowledge = `=== KNOWLEDGE BASE — active rules (priority 6) ===\n${shown || '(no active rules selected for this turn)'}${index}${more}\n\n${KB_TOOLS_TEXT}`;
+  }
+  return { tasks, profile, knowledge };
 }
 
 function mediaText(i: PromptInput): string {
@@ -152,11 +201,13 @@ Turn protocol:
   const responsibilities = (agent.responsibilities ?? defaultResponsibilities(project.kind ?? 'development', agent.role)).trim();
   const instructions = (agent.instructions ?? '').trim();
 
-  const parts = [system];
-  if (responsibilities) parts.push(`=== RESPONSIBILITIES (project settings for ${agentLabel(agent)}) ===\n${responsibilities}`);
-  if (instructions) parts.push(`=== ADDITIONAL INSTRUCTIONS FROM THE OPERATOR ===\n${instructions}`);
-  if (responsibilities || instructions) {
-    parts.push('If the responsibilities or operator instructions conflict with the SYSTEM PROTOCOL, follow the SYSTEM PROTOCOL — it keeps the team, tasks and approvals working.');
-  }
-  return { system, responsibilities, instructions, full: parts.join('\n\n') };
+  const ctx = i.context ? contextSections(i.context, agent.role) : { tasks: '', profile: '', knowledge: '' };
+  const parts = [system, PRIORITY_TEXT];
+  if (ctx.tasks) parts.push(ctx.tasks);
+  if (project.goal?.trim()) parts.push(`=== PROJECT REQUIREMENTS (priority 3) ===\n${project.goal.trim()}`);
+  if (responsibilities) parts.push(`=== AGENT SETTINGS: RESPONSIBILITIES of ${agentLabel(agent)} (priority 4) ===\n${responsibilities}`);
+  if (instructions) parts.push(`=== AGENT SETTINGS: ADDITIONAL INSTRUCTIONS FROM THE OPERATOR (priority 4) ===\n${instructions}`);
+  if (ctx.profile) parts.push(ctx.profile);
+  if (ctx.knowledge) parts.push(ctx.knowledge);
+  return { system, responsibilities, instructions, profile: ctx.profile, knowledge: ctx.knowledge, full: parts.join('\n\n') };
 }

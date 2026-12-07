@@ -1,4 +1,4 @@
-import type { AgentWithToken, Autonomy, Project, ProviderSettings, Role } from '@agent-hub/shared';
+import type { AgentContextBundle, AgentWithToken, Autonomy, Project, ProviderSettings, Role } from '@agent-hub/shared';
 import { claudeConnection, codexConnection } from './providers.ts';
 import { buildAgentPrompt } from '@agent-hub/shared/prompt';
 
@@ -27,6 +27,8 @@ export interface InvocationInput {
   media?: { url: string; token: string; voice: string; maxChars: number; ext: string };
   /** Audio generation is configured for the project (lets the architect plan audio tasks). */
   audioAvailable?: boolean;
+  /** Profile, relevant knowledge and current tasks prepared by the hub for this turn. */
+  context?: AgentContextBundle | null;
   /** production: whether the shared working directory is a git repository. */
   workdirIsGit?: boolean;
 }

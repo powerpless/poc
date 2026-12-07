@@ -8,7 +8,9 @@ import {
   slugify,
   audioFormatInfo,
   type AgentWithToken,
+  type AgentContextBundle,
   type ArtifactIngestRequest,
+  type ReferenceFetchRequest,
   type GitSettings,
   type HubEvent,
   type Project,
@@ -22,7 +24,7 @@ import { buildEnv, checkStatus, login, logout, testConnection, type Streamed } f
 import { buildInvocation } from './agents.ts';
 import { MediaMcpHost } from './media-mcp.ts';
 import { ensureWorkdir } from './workdir.ts';
-import { fileBody, ingestFile } from './artifacts.ts';
+import { downloadReference, fileBody, ingestFile } from './artifacts.ts';
 import { existsSync } from 'node:fs';
 import {
   authorEnv,
@@ -153,6 +155,9 @@ export class Runner {
         break;
       case 'project.updated':
         this.projects.set(e.projectId, e.project);
+        break;
+      case 'reference.fetch':
+        void this.fetchReference(e.request);
         break;
       case 'artifact.ingest':
         void this.ingest(e.request);
@@ -326,6 +331,33 @@ export class Runner {
    * Hub request: register a project file as an artifact version. All file access happens here, on the
    * runner; only metadata goes back to the hub, and the bytes are streamed to the hub's blob store.
    */
+/**
+   * Hub request: copy a profile reference file into the requesting agent's working directory
+   * (production: the shared workdir; development: the agent's own worktree), under .agent-hub/references/.
+   */
+  private async fetchReference(req: ReferenceFetchRequest) {
+    const reply = (body: unknown) => this.api('POST', `/api/runner/requests/${req.requestId}`, body).catch(() => {});
+    try {
+      const p = await this.project(req.projectId);
+      let dir: string;
+      if (p.kind === 'production') dir = await this.workdirFor(p);
+      else {
+        const repo = await this.repoFor(p, (await this.settings()).git);
+        dir = this.worktreePath(p, req.agent);
+        await ensureWorktree(repo, dir, agentBranch(req.agent), p.baseBranch);
+      }
+      const base = this.opts.hubUrl.replace(/\/$/, '');
+      const result = await downloadReference(dir, req.name, req.sha256, async () => {
+        const r = await fetch(`${base}/api/runner/profile-files/${req.fileId}`, { headers: { authorization: `Bearer ${this.opts.token}` } });
+        if (!r.ok || !r.body) throw new Error(`загрузка с хаба не удалась: HTTP ${r.status}`);
+        return r.body;
+      });
+      await reply({ ok: true, result });
+    } catch (e) {
+      await reply({ ok: false, error: (e as Error).message });
+    }
+  }
+
   private async ingest(req: ArtifactIngestRequest) {
     const reply = (body: unknown) => this.api('POST', `/api/runner/requests/${req.requestId}`, body).catch(() => {});
     try {
@@ -439,6 +471,8 @@ export class Runner {
           ? { url: this.media.url, token: mediaSession.token, voice: el.voiceName || el.voiceId, maxChars: el.maxCharsPerRequest, ext: audioFormatInfo(el.outputFormat).ext }
           : undefined,
         audioAvailable,
+        // Fresh every turn: approved knowledge and profile edits apply from the next run on.
+        context: await this.api<AgentContextBundle>('GET', `/api/runner/projects/${projectId}/context/${encodeURIComponent(agentName)}`).catch(() => null),
       });
       this.gitIdentity = authorEnv(settings.git);
       setAuthor(settings.git.authorName, settings.git.authorEmail);
