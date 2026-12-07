@@ -2,8 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AUTONOMY_LEVELS,
   HUMAN,
+  agentLabel,
   type Approval,
   type Autonomy,
+  type ModelOption,
+  type Provider,
   type Media,
   type Project,
   type ProjectState,
@@ -13,6 +16,7 @@ import {
 } from '@agent-hub/shared';
 import { Api, loadAuth, saveAuth, type Auth } from './api.ts';
 import { SettingsView, type SettingsData } from './Settings.tsx';
+import { AgentSettings } from './AgentSettings.tsx';
 
 const AUTONOMY_INFO: Record<Autonomy, string> = {
   manual: 'Каждую задачу и каждое слияние одобряете вы',
@@ -216,7 +220,13 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
             onCancel={() => setCreating(false)}
           />
         ) : state ? (
-          <ProjectView api={api} state={state} act={act} onDelete={() => removeProject(state.project)} />
+          <ProjectView
+            api={api}
+            state={state}
+            act={act}
+            onDelete={() => removeProject(state.project)}
+            models={{ codex: settingsData?.runner.providers.codex?.models, claude: settingsData?.runner.providers.claude?.models }}
+          />
         ) : (
           <div className="empty">Выберите проект слева или создайте новый.</div>
         )}
@@ -367,7 +377,21 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
 
 // ------------------------------------------------------------ project view
 
-function ProjectView({ api, state, act, onDelete }: { api: Api; state: ProjectState; act: (fn: () => Promise<unknown>) => void; onDelete: () => void }) {
+function ProjectView({
+  api,
+  state,
+  act,
+  onDelete,
+  models,
+}: {
+  api: Api;
+  state: ProjectState;
+  act: (fn: () => Promise<unknown>) => void;
+  onDelete: () => void;
+  models: Partial<Record<Provider, ModelOption[]>>;
+}) {
+  const [editing, setEditing] = useState<string | null>(null);
+  const editingAgent = state.agents.find((a) => a.name === editing) ?? null;
   const { project: p, agents, tasks, messages, approvals, runs, media } = state;
   const base = `/api/projects/${p.id}`;
   const pending = approvals.filter((a) => a.status === 'pending');
@@ -430,18 +454,43 @@ function ProjectView({ api, state, act, onDelete }: { api: Api; state: ProjectSt
 
       <div className="agents">
         {agents.map((a) => (
-          <div key={a.id} className={`agent ${a.state}`}>
-            <strong>{a.name}</strong>
+          <div key={a.id} className={`agent ${a.state} ${editing === a.name ? 'editing' : ''}`}>
+            <strong title={a.displayName ? `адрес: ${a.name}` : undefined}>{agentLabel(a)}</strong>
             <span className="muted small">
               {a.role === 'architect' ? 'архитектор' : 'исполнитель'} · {a.provider}
+              {a.model ? ` · ${a.model}` : ''}
             </span>
+            {(a.instructions || a.responsibilities !== null) && (
+              <span className="tag" title="У агента изменены обязанности или инструкции">
+                свои инструкции
+              </span>
+            )}
             <span className={`state ${a.state}`}>{a.state}</span>
             <button className="ghost small" onClick={() => act(() => api.post(`${base}/agents/${a.name}/wake`))} disabled={p.status !== 'running'}>
               разбудить
             </button>
+            <button
+              className="ghost small"
+              aria-expanded={editing === a.name}
+              onClick={() => setEditing(editing === a.name ? null : a.name)}
+              title="Имя, роль, обязанности, инструкции, модель"
+            >
+              ⚙ настроить
+            </button>
           </div>
         ))}
       </div>
+      {editingAgent && (
+        <AgentSettings
+          api={api}
+          projectId={p.id}
+          agent={editingAgent}
+          models={models[editingAgent.provider] ?? []}
+          hasOpenTasks={tasks.some((t) => !['done', 'cancelled'].includes(t.status))}
+          onClose={() => setEditing(null)}
+          onSaved={() => act(async () => {})}
+        />
+      )}
 
       {pending.length > 0 && (
         <section className="approvals">
@@ -469,6 +518,7 @@ function ProjectView({ api, state, act, onDelete }: { api: Api; state: ProjectSt
           <Chat
             messages={messages}
             agents={agents.map((a) => a.name)}
+            labels={Object.fromEntries(agents.map((a) => [a.name, agentLabel(a)]))}
             onSend={(to, body) => act(() => api.post(`${base}/messages`, { to, body }))}
             onDelete={(id) => act(() => api.del(`${base}/messages/${id}`))}
             onClear={() => confirm('Очистить всю переписку проекта? Задачи и код останутся.') && act(() => api.del(`${base}/messages`))}
@@ -521,6 +571,7 @@ function ApprovalCard({ a, onResolve }: { a: Approval; onResolve: (d: 'approved'
 function Chat({
   messages,
   agents,
+  labels,
   onSend,
   onDelete,
   onClear,
@@ -528,6 +579,8 @@ function Chat({
 }: {
   messages: ProjectState['messages'];
   agents: string[];
+  /** address → display name */
+  labels: Record<string, string>;
   onSend: (to: string | null, body: string) => void;
   onDelete: (id: number) => void;
   onClear: () => void;
@@ -558,7 +611,7 @@ function Chat({
         {messages.map((m) => (
           <div key={m.id} className={`msg from-${m.from === HUMAN ? 'human' : m.from === 'system' ? 'system' : 'agent'}`}>
             <div className="meta">
-              <strong>{m.from}</strong> → {m.to ?? 'все'} · {new Date(m.createdAt).toLocaleTimeString()}
+              <strong>{labels[m.from] ?? m.from}</strong> → {m.to ? (labels[m.to] ?? m.to) : 'все'} · {new Date(m.createdAt).toLocaleTimeString()}
               {m.taskId && <span className="tag">{m.taskId}</span>}
               <button className="msg-del" title="Удалить сообщение" aria-label="Удалить сообщение" onClick={() => onDelete(m.id)}>
                 ×
@@ -574,7 +627,7 @@ function Chat({
         <select value={to} onChange={(e) => setTo(e.target.value)}>
           {agents.map((a) => (
             <option key={a} value={a}>
-              → {a}
+              → {labels[a] ?? a}
             </option>
           ))}
           <option value="">→ все</option>

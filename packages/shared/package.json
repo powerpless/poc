@@ -5,6 +5,7 @@
   "type": "module",
   "exports": {
     ".": "./src/index.ts",
-    "./elevenlabs": "./src/elevenlabs.ts"
+    "./elevenlabs": "./src/elevenlabs.ts",
+    "./prompt": "./src/prompt.ts"
   }
 }

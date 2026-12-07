@@ -120,4 +120,10 @@ function migrate(db: DatabaseSync) {
   add('projects', 'repo_url', "TEXT NOT NULL DEFAULT ''");
   add('projects', 'auto_push', 'INTEGER NOT NULL DEFAULT 0');
   add('messages', 'media_id', 'TEXT');
+  // Editable agent settings. responsibilities NULL = role default; default_role backfilled from role.
+  add('agents', 'display_name', "TEXT NOT NULL DEFAULT ''");
+  add('agents', 'responsibilities', 'TEXT');
+  add('agents', 'instructions', "TEXT NOT NULL DEFAULT ''");
+  add('agents', 'default_role', 'TEXT');
+  db.exec('UPDATE agents SET default_role = role WHERE default_role IS NULL');
 }

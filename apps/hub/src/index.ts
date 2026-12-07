@@ -9,7 +9,8 @@ import { ElevenLabs, ElevenLabsError } from '@agent-hub/shared/elevenlabs';
 import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { AUTONOMY_LEVELS, HUMAN, REPO_URL_RE, type HubEvent } from '@agent-hub/shared';
+import { AUTONOMY_LEVELS, HUMAN, REPO_URL_RE, audioFormatInfo, type HubEvent } from '@agent-hub/shared';
+import { buildAgentPrompt } from '@agent-hub/shared/prompt';
 import { openDb } from './db.ts';
 import { HubError, Store } from './store.ts';
 import { buildMcpServer } from './mcp.ts';
@@ -187,6 +188,51 @@ app.register(async (api) => {
   api.post('/projects/:id/tasks/:taskId/cancel', async (req) => {
     const p = req.params as any;
     return store.cancelTask(p.id, p.taskId);
+  });
+
+  // ---- agent settings (per project)
+  api.patch('/projects/:id/agents/:name', async (req) => {
+    const p = req.params as any;
+    const patch = z
+      .object({
+        displayName: z.string().trim().max(60).optional(),
+        role: z.enum(['architect', 'executor']).optional(),
+        responsibilities: z.string().max(10_000).nullable().optional(),
+        instructions: z.string().max(20_000).optional(),
+        model: z
+          .string()
+          .trim()
+          .regex(/^[A-Za-z0-9._:\/\[\]@-]{0,100}$/, 'недопустимое имя модели')
+          .nullable()
+          .optional(),
+      })
+      .parse(req.body);
+    return store.updateAgentSettings(p.id, p.name, patch);
+  });
+
+  api.post('/projects/:id/agents/:name/reset', async (req) => {
+    const p = req.params as any;
+    return store.resetAgentSettings(p.id, p.name);
+  });
+
+  /** The exact prompt the runner will build on the next turn (cwd and wake reason are placeholders). */
+  api.get('/projects/:id/agents/:name/prompt', async (req) => {
+    const p = req.params as any;
+    const state = store.getState(p.id);
+    const agent = state.agents.find((a) => a.name === p.name);
+    if (!agent) throw new HubError('agent not found', 404);
+    const el = store.getSettingsRaw().elevenlabs;
+    const audio = el.enabled && !!el.apiKey;
+    return buildAgentPrompt({
+      project: state.project,
+      agent,
+      team: state.agents,
+      cwd: '<рабочая папка агента на машине runner’а>',
+      reasons: ['<причина пробуждения — подставляется при запуске>'],
+      notes: [],
+      media: audio && agent.role === 'executor' ? { voice: el.voiceName || el.voiceId, maxChars: el.maxCharsPerRequest, ext: audioFormatInfo(el.outputFormat).ext } : undefined,
+      audioAvailable: audio,
+    });
   });
 
   api.post('/projects/:id/agents/:name/wake', async (req) => {

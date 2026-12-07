@@ -2,6 +2,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_ELEVENLABS_SETTINGS,
+  type AgentSettingsPatch,
   DEFAULT_GIT_SETTINGS,
   DEFAULT_PROVIDER_SETTINGS,
   type ElevenLabsSettings,
@@ -62,9 +63,13 @@ const toAgent = (r: Row): Agent => ({
   id: r.id,
   projectId: r.project_id,
   name: r.name,
+  displayName: r.display_name ?? '',
   provider: r.provider,
   role: r.role,
+  defaultRole: r.default_role ?? r.role,
   model: r.model,
+  responsibilities: r.responsibilities ?? null,
+  instructions: r.instructions ?? '',
   state: r.state,
   lastRunAt: r.last_run_at,
 });
@@ -272,8 +277,55 @@ export class Store {
 
   private addAgent(projectId: string, name: string, provider: Provider, role: Role, model: string | null) {
     this.db
-      .prepare('INSERT INTO agents (id, project_id, name, provider, role, model, token) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(shortId('a'), projectId, name, provider, role, model, `ah_${randomBytes(24).toString('hex')}`);
+      .prepare('INSERT INTO agents (id, project_id, name, provider, role, default_role, model, token) VALUES (?, ?, ?, ?, ?, ?, ?, ?)')
+      .run(shortId('a'), projectId, name, provider, role, role, model, `ah_${randomBytes(24).toString('hex')}`);
+  }
+
+  /**
+   * Update an agent's editable settings. The address (`name`), provider, token and git branch never change.
+   * Role changes swap roles with the other agent so the team always has one architect and one executor;
+   * that is only allowed while no task is open, because open work is tied to the current executor's branch.
+   */
+  updateAgentSettings(projectId: string, name: string, patch: AgentSettingsPatch): Agent {
+    const agent = this.getAgent(projectId, name);
+    this.db.exec('BEGIN');
+    try {
+      if (patch.role && patch.role !== agent.role) this.swapRoles(projectId, agent, patch.role);
+      const cols: [string, unknown][] = [];
+      if (patch.displayName !== undefined) cols.push(['display_name', patch.displayName.trim() === agent.name ? '' : patch.displayName.trim()]);
+      if (patch.responsibilities !== undefined) cols.push(['responsibilities', patch.responsibilities]);
+      if (patch.instructions !== undefined) cols.push(['instructions', patch.instructions]);
+      if (patch.model !== undefined) cols.push(['model', patch.model?.trim() || null]);
+      for (const [col, v] of cols) this.db.prepare(`UPDATE agents SET ${col} = ? WHERE id = ?`).run(v as any, agent.id);
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+    for (const a of this.listAgents(projectId)) this.emit({ type: 'agent.updated', projectId, agent: a });
+    return this.getAgent(projectId, name);
+  }
+
+  /** Restore name, role, responsibilities, instructions and model to their defaults. */
+  resetAgentSettings(projectId: string, name: string): Agent {
+    const agent = this.getAgent(projectId, name);
+    return this.updateAgentSettings(projectId, name, {
+      displayName: '',
+      role: agent.defaultRole,
+      responsibilities: null,
+      instructions: '',
+      model: null,
+    });
+  }
+
+  private swapRoles(projectId: string, agent: Agent, role: Role) {
+    const open = this.listTasks(projectId).filter((t) => !['done', 'cancelled'].includes(t.status));
+    if (open.length) {
+      throw new HubError(`Сменить роль можно только без открытых задач (сейчас открыто: ${open.length}). Завершите или отмените их.`, 409);
+    }
+    const other = this.listAgents(projectId).find((a) => a.name !== agent.name && a.role === role);
+    this.db.prepare('UPDATE agents SET role = ? WHERE id = ?').run(role, agent.id);
+    if (other) this.db.prepare('UPDATE agents SET role = ? WHERE id = ?').run(agent.role, other.id);
   }
 
   listAgents(projectId: string): Agent[] {

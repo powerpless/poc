@@ -35,11 +35,14 @@ export function buildMcpServer(store: Store, agent: Agent): McpServer {
     () =>
       guard(() => {
         const s = store.getState(pid);
+        // Re-read: role/name may have been edited since the token was issued.
+        const me = s.agents.find((a) => a.name === agent.name) ?? agent;
+        const label = (a: typeof me) => (a.displayName && a.displayName !== a.name ? `${a.displayName} [address: ${a.name}]` : a.name);
         return [
-          `You are "${agent.name}" — ${agent.role}.`,
+          `You are "${label(me)}" — ${me.role}.`,
           `Project: ${s.project.name} (autonomy: ${s.project.autonomy}, base branch: ${s.project.baseBranch})`,
           `Goal:\n${s.project.goal || '(not set — ask the human)'}`,
-          `Team: ${s.agents.map((a) => `${a.name} (${a.role}, ${a.provider})`).join(', ')}, plus "${HUMAN}".`,
+          `Team: ${s.agents.map((a) => `${label(a)} (${a.role}, ${a.provider})`).join(', ')}, plus "${HUMAN}". Use the address in post_message "to".`,
           `Your git branch: ${agentBranch(agent.name)}`,
           `Tasks:\n${s.tasks.map(fmtTask).join('\n') || '(none)'}`,
         ].join('\n\n');

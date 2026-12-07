@@ -17,7 +17,8 @@
     "typecheck": "tsc -p apps/hub && tsc -p packages/runner && tsc -p apps/web && tsc -p apps/desktop",
     "ui-check": "node scripts/ui-check.mjs",
     "test:git": "tsx scripts/git-flow.ts",
-    "test:media": "tsx scripts/media-flow.ts"
+    "test:media": "tsx scripts/media-flow.ts",
+    "test:agents": "tsx scripts/agent-settings.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

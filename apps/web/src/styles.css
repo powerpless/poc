@@ -213,3 +213,14 @@ label.check { display: flex; flex-direction: row; align-items: center; gap: 8px;
 .inline { display: flex; gap: 6px; }
 .inline input { flex: 1; min-width: 0; }
 audio.preview { height: 32px; margin-top: 4px; width: 100%; }
+
+/* agent settings */
+.agent.editing { border-color: var(--accent); }
+.agent-settings { display: grid; gap: 12px; border-color: var(--accent); }
+.agent-settings code { font-size: 12px; background: var(--code); padding: 0 4px; border-radius: 4px; }
+.label-row { display: flex; align-items: center; gap: 8px; }
+.tag.edited { background: var(--accent); color: var(--accent-text); }
+button.fit { justify-self: start; }
+.prompt-preview { display: grid; gap: 6px; }
+.prompt-preview .log { max-height: 360px; }
+.log.locked { border-left: 3px solid var(--muted); }

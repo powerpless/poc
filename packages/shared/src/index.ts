@@ -31,12 +31,39 @@ export interface Project {
 export interface Agent {
   id: string;
   projectId: string;
-  name: string; // 'gpt' | 'claude' — address used in messages
+  /** Stable address used in messages, tasks, git branch hub/<name> and worktree. Not editable. */
+  name: string;
+  /** Human-facing name shown in the UI and used in the agent's prompt. Empty = same as `name`. */
+  displayName: string;
   provider: Provider;
   role: Role;
+  /** Role the agent was created with — restored by "reset to defaults". */
+  defaultRole: Role;
+  /** null = CLI / provider-settings default. */
   model: string | null;
+  /** Editable description of duties. null = built-in default for the role (DEFAULT_RESPONSIBILITIES). */
+  responsibilities: string | null;
+  /** Free-form operator instructions appended to the prompt. */
+  instructions: string;
   state: 'idle' | 'queued' | 'running' | 'error';
   lastRunAt: string | null;
+}
+
+/** Editable agent settings (PATCH /api/projects/:id/agents/:name). */
+export interface AgentSettingsPatch {
+  displayName?: string;
+  role?: Role;
+  responsibilities?: string | null;
+  instructions?: string;
+  model?: string | null;
+}
+
+export const agentLabel = (a: Pick<Agent, 'name' | 'displayName'>) => a.displayName || a.name;
+
+export interface ModelOption {
+  id: string;
+  label: string;
+  description?: string;
 }
 
 /** Agent including its secret MCP token. Only returned to runners/admins. */
@@ -231,6 +258,8 @@ export interface ProviderStatus {
   /** Human-readable auth state as reported by the CLI. */
   auth: string;
   loggedIn: boolean | null;
+  /** Models offered by the CLI (codex: `codex debug models`; claude: aliases from `claude --help` + known ids). */
+  models?: ModelOption[];
   /** Result of the last "test connection" run. */
   test?: { ok: boolean; at: string; ms: number; output: string };
   /** Output of an in-flight / last login, logout or test command. */

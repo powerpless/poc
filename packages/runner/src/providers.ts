@@ -2,7 +2,7 @@ import { execFile, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
-import type { Provider, ProviderSettings, ProviderStatus } from '@agent-hub/shared';
+import type { ModelOption, Provider, ProviderSettings, ProviderStatus } from '@agent-hub/shared';
 
 /** CLI args + environment that implement a provider's connection settings. */
 export interface Connection {
@@ -91,6 +91,42 @@ function codexConfiguredProvider(): string | null {
   }
 }
 
+/** Full Claude model ids offered in addition to the aliases the CLI advertises. */
+const CLAUDE_KNOWN_MODELS: ModelOption[] = [
+  { id: 'claude-fable-5-2', label: 'Claude Fable 5.2' },
+  { id: 'claude-opus-5-5', label: 'Claude Opus 5.5' },
+  { id: 'claude-sonnet-5-5', label: 'Claude Sonnet 5.5' },
+  { id: 'claude-haiku-5-5', label: 'Claude Haiku 5.5' },
+];
+
+/**
+ * Models selectable for an agent.
+ * codex: the CLI's own catalog (`codex debug models`, entries with visibility "list").
+ * claude: the CLI has no listing command — aliases parsed from `claude --help` plus known full ids.
+ */
+export async function listModels(provider: Provider, env: NodeJS.ProcessEnv): Promise<ModelOption[]> {
+  if (provider === 'codex') {
+    const r = await run('codex', ['debug', 'models'], env, 60_000);
+    try {
+      const models: any[] = JSON.parse(r.out).models ?? [];
+      return models
+        .filter((m) => m.slug && (m.visibility ?? 'list') === 'list')
+        .sort((a, b) => (a.priority ?? 99) - (b.priority ?? 99))
+        .map((m) => ({ id: String(m.slug), label: String(m.display_name ?? m.slug), description: m.description ? String(m.description) : undefined }));
+    } catch {
+      return [];
+    }
+  }
+  const help = await run('claude', ['--help'], env);
+  const modelHelp = help.out.match(/--model <model>([\s\S]*?)(?:\n\s{2}-|\n\n)/)?.[1] ?? '';
+  const aliases = [...modelHelp.matchAll(/'([a-z][a-z0-9-]*)'/g)].map((m) => m[1]);
+  const fromHelp = [...new Set(aliases.length ? aliases : ['fable', 'opus', 'sonnet'])].map((a) => ({
+    id: a,
+    label: `${a} (псевдоним — последняя версия)`,
+  }));
+  return [...fromHelp, ...CLAUDE_KNOWN_MODELS];
+}
+
 export async function checkStatus(provider: Provider, s: ProviderSettings): Promise<ProviderStatus> {
   const conn = connectionFor(provider, s, null);
   const env = buildEnv(conn);
@@ -98,7 +134,7 @@ export async function checkStatus(provider: Provider, s: ProviderSettings): Prom
   if (version.code === -1) {
     return { provider, installed: false, version: '', auth: `${provider} не найден в PATH`, loggedIn: false };
   }
-  const base = { provider, installed: true, version: version.out.split('\n')[0] ?? '' };
+  const base = { provider, installed: true, version: version.out.split('\n')[0] ?? '', models: await listModels(provider, env) };
 
   if (provider === 'codex') {
     const login = await run('codex', ['login', 'status'], env);
