@@ -2,10 +2,36 @@ import { spawn } from 'node:child_process';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
-import { agentBranch, type AgentWithToken, type HubEvent, type Project, type Provider, type ProviderAction, type ProviderStatus, type Run, type Settings } from '@agent-hub/shared';
+import {
+  HUMAN,
+  agentBranch,
+  type AgentWithToken,
+  type GitSettings,
+  type HubEvent,
+  type Project,
+  type Provider,
+  type ProviderAction,
+  type ProviderStatus,
+  type Run,
+  type Settings,
+} from '@agent-hub/shared';
 import { buildEnv, checkStatus, login, logout, testConnection, type Streamed } from './providers.ts';
 import { buildInvocation } from './agents.ts';
-import { autoCommit, checkRepo, ensureWorktree, initRepo, mergeIntoBase, syncWithBase } from './git.ts';
+import {
+  authorEnv,
+  autoCommit,
+  checkRepo,
+  cloneRepo,
+  ensureWorktree,
+  git as gitCmd,
+  initRepo,
+  mergeIntoBase,
+  pullBase,
+  pushBase,
+  redactUrl,
+  setAuthor,
+  syncWithBase,
+} from './git.ts';
 
 export interface RunnerOptions {
   hubUrl: string;
@@ -112,6 +138,12 @@ export class Runner {
       case 'project.updated':
         this.projects.set(e.projectId, e.project);
         break;
+      case 'project.prepare':
+        void this.prepare(e.projectId);
+        break;
+      case 'project.sync':
+        void this.sync(e.projectId, e.push);
+        break;
       case 'agent.wake':
         this.enqueue(e.projectId, e.agent, e.reason);
         break;
@@ -161,18 +193,83 @@ export class Runner {
     return p;
   }
 
-  /** Ensure the project's main repo exists on this machine. New projects get a fresh repo in the workspace. */
-  private async repoFor(p: Project): Promise<string> {
-    if (!p.repoPath) {
-      const slug = p.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project';
-      const path = join(this.opts.workspace, 'repos', `${slug}-${p.id}`);
-      await initRepo(path, p.baseBranch);
-      await this.api('PATCH', `/api/projects/${p.id}`, { repoPath: path });
-      p.repoPath = path;
-      this.log(`created repo ${path}`);
+  private repoLocks = new Map<string, Promise<unknown>>();
+
+  /** Serialize repo-level git operations (clone, pull, merge, push) per project. */
+  private withRepoLock<T>(projectId: string, fn: () => Promise<T>): Promise<T> {
+    const prev = this.repoLocks.get(projectId) ?? Promise.resolve();
+    const next = prev.catch(() => {}).then(fn);
+    this.repoLocks.set(projectId, next);
+    return next;
+  }
+
+  private systemMessage(projectId: string, body: string, to: string | null = null) {
+    return this.api('POST', `/api/runner/projects/${projectId}/message`, { body, to }).catch(() => {});
+  }
+
+  /**
+   * Ensure the project's main repo exists on this machine:
+   * existing path → verify; repoUrl → clone into the workspace; otherwise → fresh local repo.
+   */
+  private repoFor(p: Project, git: GitSettings): Promise<string> {
+    return this.withRepoLock(p.id, async () => {
+      const fresh = await this.project(p.id); // another call may have cloned meanwhile
+      Object.assign(p, fresh);
+      if (!p.repoPath) {
+        const slug = p.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'project';
+        const path = join(this.opts.workspace, 'repos', `${slug}-${p.id}`);
+        if (p.repoUrl) {
+          this.log(`cloning ${redactUrl(p.repoUrl)} → ${path}`);
+          await this.systemMessage(p.id, `Клонирую ${redactUrl(p.repoUrl)}…`, HUMAN);
+          const { base, note } = await cloneRepo(p.repoUrl, path, p.baseBranch, git);
+          const patch: Partial<Project> = { repoPath: path };
+          if (base !== p.baseBranch) patch.baseBranch = base;
+          await this.api('PATCH', `/api/projects/${p.id}`, patch);
+          Object.assign(p, patch);
+          const head = (await gitCmd(path, ['log', '--oneline', '-1'])).out;
+          await this.systemMessage(p.id, `Репозиторий склонирован в ${path}\nВетка: ${p.baseBranch}, последний коммит: ${head}${note ? `\nВнимание: ${note}` : ''}`, HUMAN);
+        } else {
+          await initRepo(path, p.baseBranch);
+          await this.api('PATCH', `/api/projects/${p.id}`, { repoPath: path });
+          p.repoPath = path;
+          this.log(`created repo ${path}`);
+        }
+      }
+      await checkRepo(p.repoPath, p.baseBranch);
+      return p.repoPath;
+    });
+  }
+
+  /** Clone/create the repo as soon as a project is created and report problems in the chat. */
+  private async prepare(projectId: string) {
+    try {
+      const p = await this.project(projectId);
+      if (p.repoPath && !p.repoUrl) return;
+      await this.repoFor(p, (await this.settings()).git);
+    } catch (e) {
+      await this.systemMessage(projectId, `❌ Репозиторий не готов: ${(e as Error).message}`, HUMAN);
     }
-    await checkRepo(p.repoPath, p.baseBranch);
-    return p.repoPath;
+  }
+
+  /** Pull base from origin and optionally push it. Triggered from the UI. */
+  private async sync(projectId: string, push: boolean) {
+    try {
+      const p = await this.project(projectId);
+      const g = (await this.settings()).git;
+      const repo = await this.repoFor(p, g);
+      const lines: string[] = [];
+      await this.withRepoLock(projectId, async () => {
+        const pulled = await pullBase(repo, p.baseBranch, g);
+        lines.push(`${pulled.ok ? '⬇' : '❌'} Получение: ${pulled.out}`);
+        if (push && pulled.ok) {
+          const pushed = await pushBase(repo, p.baseBranch, g);
+          lines.push(`${pushed.ok ? '⬆' : '❌'} Отправка: ${pushed.out}`);
+        }
+      });
+      await this.systemMessage(projectId, lines.join('\n'), HUMAN);
+    } catch (e) {
+      await this.systemMessage(projectId, `❌ Синхронизация не удалась: ${(e as Error).message}`, HUMAN);
+    }
   }
 
   private worktreePath(p: Project, agent: string) {
@@ -197,10 +294,20 @@ export class Runner {
     let status: 'ok' | 'error' = 'ok';
     try {
       if (!providerSettings.enabled) throw new Error(`Провайдер ${agent.provider} отключён в настройках`);
-      const repo = await this.repoFor(p);
+      const repo = await this.repoFor(p, settings.git);
+      const notes: string[] = [];
+      if (p.repoUrl) {
+        // Pick up commits pushed to the remote by humans or CI since the last turn.
+        const pulled = await this.withRepoLock(p.id, () => pullBase(repo, p.baseBranch, settings.git));
+        if (!pulled.ok) {
+          notes.push(`Could not update ${p.baseBranch} from origin: ${pulled.out}`);
+          await logChunk(`⚠ origin: ${pulled.out}`);
+        } else if (pulled.out.startsWith('получено')) {
+          await logChunk(`⬇ origin: ${pulled.out}`);
+        }
+      }
       const cwd = this.worktreePath(p, agentName);
       await ensureWorktree(repo, cwd, agentBranch(agentName), p.baseBranch);
-      const notes: string[] = [];
       const conflict = await syncWithBase(cwd, p.baseBranch);
       if (conflict) notes.push(conflict);
 
@@ -215,6 +322,8 @@ export class Runner {
         notes,
         settings: providerSettings,
       });
+      this.gitIdentity = authorEnv(settings.git);
+      setAuthor(settings.git.authorName, settings.git.authorEmail);
       this.log(`▶ ${agentName}@${p.name}: ${reasons.join('; ')}`);
       await logChunk(`▶ ${inv.command} (${p.autonomy}) in ${cwd}`);
       const code = await this.exec(inv, cwd, logChunk);
@@ -236,7 +345,7 @@ export class Runner {
     return new Promise((resolveExit) => {
       const child = spawn(inv.command, inv.args, {
         cwd,
-        env: buildEnv(inv),
+        env: buildEnv(inv, this.gitIdentity),
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });
@@ -291,6 +400,8 @@ export class Runner {
   }
 
   private active = new Map<Provider, Streamed>();
+  /** Commit identity passed to agent CLIs. */
+  private gitIdentity: Record<string, string> = {};
 
   private async providerCommand(provider: Provider, action: ProviderAction) {
     const s = (await this.settings()).providers[provider];
@@ -336,12 +447,27 @@ export class Runner {
     const p = await this.project(projectId);
     const state = await this.api('GET', `/api/projects/${projectId}`);
     const task = state.tasks.find((t: any) => t.id === taskId);
-    const repo = await this.repoFor(p);
+    const g = (await this.settings()).git;
+    setAuthor(g.authorName, g.authorEmail);
+    const repo = await this.repoFor(p, g);
     // Make sure nothing is left uncommitted in the executor worktree.
     const agent = branch.replace(/^hub\//, '');
     await autoCommit(this.worktreePath(p, agent), 'WIP: auto-commit by agent-hub before merge').catch(() => false);
-    const r = await mergeIntoBase(repo, p.baseBranch, branch, `Merge ${branch}: ${task?.title ?? taskId} (${taskId})`);
-    this.log(`merge ${branch} → ${p.baseBranch}: ${r.ok ? 'ok' : 'failed'}`);
-    await this.api('POST', '/api/runner/merge-result', { projectId, taskId, ok: r.ok, info: r.out });
+    const { ok, info } = await this.withRepoLock(projectId, async () => {
+      const notes: string[] = [];
+      if (p.repoUrl) {
+        const pulled = await pullBase(repo, p.baseBranch, g);
+        if (!pulled.ok) notes.push(`⚠ origin: ${pulled.out}`);
+      }
+      const r = await mergeIntoBase(repo, p.baseBranch, branch, `Merge ${branch}: ${task?.title ?? taskId} (${taskId})`);
+      notes.unshift(r.out);
+      if (r.ok && p.repoUrl && p.autoPush) {
+        const pushed = await pushBase(repo, p.baseBranch, g);
+        notes.push(`${pushed.ok ? '⬆' : '❌'} ${pushed.out}`);
+      }
+      return { ok: r.ok, info: notes.join('\n') };
+    });
+    this.log(`merge ${branch} → ${p.baseBranch}: ${ok ? 'ok' : 'failed'}`);
+    await this.api('POST', '/api/runner/merge-result', { projectId, taskId, ok, info });
   }
 }

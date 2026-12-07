@@ -58,7 +58,9 @@ Project: ${project.name}. Autonomy mode: ${project.autonomy}.
 ${roleText[agent.role]}
 
 Working directory: ${cwd}
-This is a git worktree on branch ${agentBranch(agent.name)} (base branch: ${base}).
+This is a git worktree on branch ${agentBranch(agent.name)} (base branch: ${base}).${
+    project.repoUrl ? `\nThe project is cloned from a remote repository. Never run git push/pull/fetch yourself — the runner syncs with the remote and merges approved work.` : ''
+  }
 
 You were woken up because:
 ${reasons.map((r) => `- ${r}`).join('\n')}

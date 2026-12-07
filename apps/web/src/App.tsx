@@ -231,6 +231,8 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
     name: '',
     goal: '',
     repoPath: '',
+    repoUrl: '',
+    autoPush: false,
     baseBranch: 'main',
     autonomy: 'review' as Autonomy,
     architect: 'codex',
@@ -238,6 +240,7 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
     maxRuns: 60,
     maxIterations: 3,
   });
+  const [source, setSource] = useState<'new' | 'clone' | 'local'>('new');
   const [err, setErr] = useState('');
   const set = (k: keyof typeof f) => (e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement | HTMLSelectElement>) =>
     setF({ ...f, [k]: e.target.type === 'number' ? Number(e.target.value) : e.target.value });
@@ -246,6 +249,9 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
     try {
       const s = await api.post<ProjectState>('/api/projects', {
         ...f,
+        repoPath: source === 'local' ? f.repoPath.trim() : '',
+        repoUrl: source === 'clone' ? f.repoUrl.trim() : '',
+        autoPush: source === 'clone' && f.autoPush,
         architect: { provider: f.architect },
         executor: { provider: f.executor },
       });
@@ -265,14 +271,50 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
         Цель — что должно получиться
         <textarea rows={6} value={f.goal} onChange={set('goal')} placeholder="Опишите продукт, ограничения, стек, критерии готовности…" />
       </label>
+      <div className="field">
+        <span className="label">Код проекта</span>
+        <div className="segmented" role="radiogroup">
+          {(
+            [
+              ['new', 'Новый репозиторий'],
+              ['clone', 'Клонировать из Git'],
+              ['local', 'Локальная папка'],
+            ] as const
+          ).map(([id, label]) => (
+            <button key={id} type="button" role="radio" aria-checked={source === id} className={source === id ? 'active' : ''} onClick={() => setSource(id)}>
+              {label}
+            </button>
+          ))}
+        </div>
+        <span className="muted small">
+          {source === 'new' && 'Runner создаст пустой git-репозиторий в своей рабочей папке.'}
+          {source === 'clone' && 'Runner склонирует репозиторий (GitHub, GitLab…) сразу после создания проекта. Для приватных — токен в Настройках → Git, либо вход в git на машине runner’а.'}
+          {source === 'local' && 'Существующий git-репозиторий на машине runner’а. В нём должна быть открыта базовая ветка без незакоммиченных изменений.'}
+        </span>
+      </div>
+      {source === 'clone' && (
+        <>
+          <label>
+            URL репозитория
+            <input value={f.repoUrl} onChange={set('repoUrl')} placeholder="https://github.com/user/repo.git" required />
+          </label>
+          <label className="check">
+            <input type="checkbox" checked={f.autoPush} onChange={(e) => setF({ ...f, autoPush: e.target.checked })} />
+            Отправлять (push) базовую ветку в удалённый репозиторий после каждого слияния
+          </label>
+        </>
+      )}
       <div className="row">
-        <label>
-          Путь к репозиторию на машине runner'а
-          <input value={f.repoPath} onChange={set('repoPath')} placeholder="пусто = создать новый" />
-        </label>
+        {source === 'local' && (
+          <label>
+            Путь к репозиторию на машине runner’а
+            <input value={f.repoPath} onChange={set('repoPath')} placeholder="C:\projects\my-app" required />
+          </label>
+        )}
         <label>
           Базовая ветка
           <input value={f.baseBranch} onChange={set('baseBranch')} />
+          {source === 'clone' && <span className="muted small">Если такой ветки нет — возьмём основную ветку репозитория.</span>}
         </label>
       </div>
       <div className="row">
@@ -336,7 +378,7 @@ function ProjectView({ api, state, act, onDelete }: { api: Api; state: ProjectSt
         <div>
           <h2>{p.name}</h2>
           <div className="muted small">
-            {p.repoPath || 'репозиторий будет создан runner’ом'} · {p.baseBranch} · запусков {p.runCount}/{p.maxRuns}
+            {p.repoUrl ? p.repoUrl : p.repoPath || 'репозиторий будет создан runner’ом'} · {p.baseBranch} · запусков {p.runCount}/{p.maxRuns}
           </div>
         </div>
         <div className="controls">
@@ -363,6 +405,27 @@ function ProjectView({ api, state, act, onDelete }: { api: Api; state: ProjectSt
         </div>
       </header>
       {p.autonomy === 'bypass' && <div className="warn">Режим bypass: агенты выполняют любые команды без песочницы.</div>}
+      {p.repoUrl && (
+        <div className="repo-bar">
+          <span className="repo-icon" aria-hidden>
+            ⎇
+          </span>
+          <a href={/^https?:\/\//.test(p.repoUrl) ? p.repoUrl.replace(/\.git$/, '') : undefined} target="_blank" rel="noreferrer" className="repo-url">
+            {p.repoUrl}
+          </a>
+          <span className="muted small">{p.repoPath ? `→ ${p.repoPath}` : 'клонируется…'}</span>
+          <label className="check small">
+            <input type="checkbox" checked={p.autoPush} onChange={(e) => act(() => api.patch(base, { autoPush: e.target.checked }))} />
+            push после слияния
+          </label>
+          <button className="small" onClick={() => act(() => api.post(`${base}/sync`, { push: false }))} title="git fetch + обновить базовую ветку из origin">
+            ⬇ Получить изменения
+          </button>
+          <button className="small" onClick={() => confirm(`Отправить ветку ${p.baseBranch} в ${p.repoUrl}?`) && act(() => api.post(`${base}/sync`, { push: true }))}>
+            ⬆ Отправить (push)
+          </button>
+        </div>
+      )}
 
       <div className="agents">
         {agents.map((a) => (

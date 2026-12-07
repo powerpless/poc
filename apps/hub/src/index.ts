@@ -7,7 +7,7 @@ import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { AUTONOMY_LEVELS, HUMAN, type HubEvent } from '@agent-hub/shared';
+import { AUTONOMY_LEVELS, HUMAN, REPO_URL_RE, type HubEvent } from '@agent-hub/shared';
 import { openDb } from './db.ts';
 import { HubError, Store } from './store.ts';
 import { buildMcpServer } from './mcp.ts';
@@ -93,6 +93,13 @@ app.get('/ws', { websocket: true }, (socket, req) => {
 
 // ------------------------------------------------------------------- REST
 
+const repoUrlSchema = z
+  .string()
+  .trim()
+  .refine((s) => s === '' || REPO_URL_RE.test(s), 'URL репозитория: https://…, ssh://…, git@host:path или file://…');
+// Branch names go to git as arguments: forbid option-like and odd names.
+const branchSchema = z.string().trim().regex(/^(?!-)[A-Za-z0-9._\/-]{1,100}$/, 'некорректное имя ветки');
+
 app.get('/api/health', async () => ({ ok: true }));
 
 app.register(async (api) => {
@@ -107,7 +114,9 @@ app.register(async (api) => {
         name: z.string().min(1),
         goal: z.string().default(''),
         repoPath: z.string().default(''),
-        baseBranch: z.string().default('main'),
+        repoUrl: repoUrlSchema.default(''),
+        autoPush: z.boolean().default(false),
+        baseBranch: branchSchema.default('main'),
         autonomy: z.enum(AUTONOMY_LEVELS as [string, ...string[]]).default('review'),
         maxRuns: z.number().int().positive().optional(),
         maxIterations: z.number().int().positive().optional(),
@@ -126,7 +135,9 @@ app.register(async (api) => {
         name: z.string().min(1).optional(),
         goal: z.string().optional(),
         repoPath: z.string().optional(),
-        baseBranch: z.string().optional(),
+        repoUrl: repoUrlSchema.optional(),
+        autoPush: z.boolean().optional(),
+        baseBranch: branchSchema.optional(),
         autonomy: z.enum(AUTONOMY_LEVELS as [string, ...string[]]).optional(),
         status: z.enum(['running', 'paused']).optional(),
         maxRuns: z.number().int().positive().optional(),
@@ -154,6 +165,12 @@ app.register(async (api) => {
   api.delete('/projects/:id/messages/:messageId', async (req) => {
     const p = req.params as any;
     store.deleteMessage(p.id, z.coerce.number().int().parse(p.messageId));
+    return { ok: true };
+  });
+
+  api.post('/projects/:id/sync', async (req) => {
+    const { push } = z.object({ push: z.boolean().default(false) }).parse(req.body ?? {});
+    store.syncProject((req.params as any).id, push);
     return { ok: true };
   });
 
@@ -208,7 +225,23 @@ app.register(async (api) => {
   });
 
   // ---- runner-only endpoints (same admin token for now)
+  api.put('/settings/git', async (req) => {
+    const patch = z
+      .object({
+        token: z.string().optional(),
+        username: z.string().max(100).optional(),
+        authorName: z.string().max(100).optional(),
+        authorEmail: z.string().max(200).optional(),
+      })
+      .parse(req.body);
+    return store.updateGitSettings(patch);
+  });
+
   api.get('/runner/settings', async () => store.getSettingsRaw());
+  api.post('/runner/projects/:id/message', async (req) => {
+    const b = z.object({ body: z.string().min(1), to: z.string().nullish() }).parse(req.body);
+    return store.postMessage((req.params as any).id, 'system', b.to ?? null, b.body, null, false);
+  });
   api.post('/runner/status', async (req) => {
     store.setRunnerStatus({ ...(req.body as any), online: true });
     return { ok: true };

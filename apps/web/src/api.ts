@@ -39,7 +39,10 @@ export class Api {
       body: body !== undefined ? JSON.stringify(body) : undefined,
     });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.error ?? `HTTP ${r.status}`);
+    if (!r.ok) {
+      const details = Array.isArray(j.issues) ? j.issues.map((i: { message: string }) => i.message).join('; ') : '';
+      throw new Error(details || j.error || `HTTP ${r.status}`);
+    }
     return j as T;
   }
 

@@ -11,8 +11,12 @@ export interface Project {
   id: string;
   name: string;
   goal: string;
-  /** Absolute path on the runner machine. Empty = runner creates a fresh repo. */
+  /** Absolute path on the runner machine. Empty = runner clones repoUrl, or creates a fresh repo. */
   repoPath: string;
+  /** Remote repository (https / ssh / file URL). Empty = local-only project. */
+  repoUrl: string;
+  /** Push the base branch to origin after every merge. */
+  autoPush: boolean;
   baseBranch: string;
   autonomy: Autonomy;
   status: ProjectStatus;
@@ -130,9 +134,29 @@ export interface ProviderSettings {
   profile: string;
 }
 
+export interface GitSettings {
+  /** HTTPS token for private remotes (GitHub PAT, GitLab token…). Never sent to the UI. */
+  token?: string;
+  hasToken?: boolean;
+  /** Username paired with the token: x-access-token (GitHub), oauth2 (GitLab)… */
+  username: string;
+  authorName: string;
+  authorEmail: string;
+}
+
+export const DEFAULT_GIT_SETTINGS: GitSettings = {
+  username: 'x-access-token',
+  authorName: 'agent-hub',
+  authorEmail: 'agent-hub@localhost',
+};
+
 export interface Settings {
   providers: Record<Provider, ProviderSettings>;
+  git: GitSettings;
 }
+
+/** Accepted remote URL forms. Option-like strings ("-…") and exotic transports are rejected. */
+export const REPO_URL_RE = /^(https?:\/\/[^\s]+|ssh:\/\/[^\s]+|git@[\w.-]+:[^\s]+|file:\/\/[^\s]+)$/;
 
 export const DEFAULT_PROVIDER_SETTINGS: ProviderSettings = {
   enabled: true,
@@ -179,6 +203,10 @@ export type HubEvent =
   /** ids = null means the whole chat was cleared. */
   | { type: 'messages.deleted'; projectId: string; ids: number[] | null }
   | { type: 'project.deleted'; projectId: string }
+  /** Runner instruction: make sure the repo exists (clone it) and report. */
+  | { type: 'project.prepare'; projectId: string }
+  /** Runner instruction: fetch/fast-forward base from origin, optionally push. */
+  | { type: 'project.sync'; projectId: string; push: boolean }
   | { type: 'approval.updated'; projectId: string; approval: Approval }
   | { type: 'run.updated'; projectId: string; run: Run }
   /** Runner instruction: start (or re-queue) an agent turn. */

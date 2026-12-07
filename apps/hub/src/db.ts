@@ -92,5 +92,16 @@ export function openDb(path: string): DatabaseSync {
       finished_at TEXT
     );
   `);
+  migrate(db);
   return db;
+}
+
+/** Additive column migrations for databases created by older versions. */
+function migrate(db: DatabaseSync) {
+  const add = (table: string, column: string, ddl: string) => {
+    const cols = db.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
+    if (!cols.some((c) => c.name === column)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${ddl}`);
+  };
+  add('projects', 'repo_url', "TEXT NOT NULL DEFAULT ''");
+  add('projects', 'auto_push', 'INTEGER NOT NULL DEFAULT 0');
 }

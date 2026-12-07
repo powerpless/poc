@@ -15,7 +15,8 @@
     "build": "npm run build -w @agent-hub/web",
     "smoke": "tsx scripts/smoke.ts",
     "typecheck": "tsc -p apps/hub && tsc -p packages/runner",
-    "ui-check": "node scripts/ui-check.mjs"
+    "ui-check": "node scripts/ui-check.mjs",
+    "test:git": "tsx scripts/git-flow.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

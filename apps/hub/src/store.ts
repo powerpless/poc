@@ -1,7 +1,9 @@
 import { randomBytes, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
+  DEFAULT_GIT_SETTINGS,
   DEFAULT_PROVIDER_SETTINGS,
+  type GitSettings,
   HUMAN,
   SYSTEM,
   type ProviderAction,
@@ -43,6 +45,8 @@ const toProject = (r: Row): Project => ({
   name: r.name,
   goal: r.goal,
   repoPath: r.repo_path,
+  repoUrl: r.repo_url ?? '',
+  autoPush: !!r.auto_push,
   baseBranch: r.base_branch,
   autonomy: r.autonomy,
   status: r.status,
@@ -111,6 +115,8 @@ export interface CreateProjectInput {
   name: string;
   goal?: string;
   repoPath?: string;
+  repoUrl?: string;
+  autoPush?: boolean;
   baseBranch?: string;
   autonomy?: Autonomy;
   maxRuns?: number;
@@ -148,14 +154,16 @@ export class Store {
     const id = shortId('p');
     this.db
       .prepare(
-        `INSERT INTO projects (id, name, goal, repo_path, base_branch, autonomy, status, max_runs, max_iterations, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 'paused', ?, ?, ?)`,
+        `INSERT INTO projects (id, name, goal, repo_path, repo_url, auto_push, base_branch, autonomy, status, max_runs, max_iterations, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'paused', ?, ?, ?)`,
       )
       .run(
         id,
         input.name,
         input.goal ?? '',
         input.repoPath ?? '',
+        input.repoUrl ?? '',
+        input.autoPush ? 1 : 0,
         input.baseBranch ?? 'main',
         input.autonomy ?? 'review',
         input.maxRuns ?? 60,
@@ -167,18 +175,22 @@ export class Store {
     this.addAgent(id, architect.name ?? defaultName(architect.provider), architect.provider, 'architect', architect.model ?? null);
     this.addAgent(id, executor.name ?? defaultName(executor.provider), executor.provider, 'executor', executor.model ?? null);
     this.postMessage(id, SYSTEM, null, `Project created. Goal:\n${input.goal ?? '(not set)'}`);
+    // Ask the runner to clone / create the repo right away so problems surface before the first run.
+    this.emit({ type: 'project.prepare', projectId: id });
     return this.getState(id);
   }
 
   updateProject(
     id: string,
-    patch: Partial<Pick<Project, 'name' | 'goal' | 'repoPath' | 'baseBranch' | 'autonomy' | 'status' | 'maxRuns' | 'maxIterations'>>,
+    patch: Partial<Pick<Project, 'name' | 'goal' | 'repoPath' | 'repoUrl' | 'autoPush' | 'baseBranch' | 'autonomy' | 'status' | 'maxRuns' | 'maxIterations'>>,
   ): Project {
     const before = this.getProject(id);
     const cols: Record<string, string> = {
       name: 'name',
       goal: 'goal',
       repoPath: 'repo_path',
+      repoUrl: 'repo_url',
+      autoPush: 'auto_push',
       baseBranch: 'base_branch',
       autonomy: 'autonomy',
       status: 'status',
@@ -187,7 +199,7 @@ export class Store {
     };
     for (const [k, v] of Object.entries(patch)) {
       if (v === undefined || !cols[k]) continue;
-      this.db.prepare(`UPDATE projects SET ${cols[k]} = ? WHERE id = ?`).run(v as any, id);
+      this.db.prepare(`UPDATE projects SET ${cols[k]} = ? WHERE id = ?`).run(typeof v === 'boolean' ? Number(v) : (v as any), id);
     }
     // Resuming after hitting the run cap resets the counter.
     if (patch.status === 'running' && before.runCount >= before.maxRuns) {
@@ -197,6 +209,13 @@ export class Store {
     this.emit({ type: 'project.updated', projectId: id, project });
     if (before.status !== 'running' && project.status === 'running') this.kick(id);
     return project;
+  }
+
+  syncProject(id: string, push: boolean) {
+    const p = this.getProject(id);
+    if (!p.repoUrl && push) throw new HubError('у проекта нет удалённого репозитория');
+    if (!this.runnerStatus.online) throw new HubError('runner не подключён', 409);
+    this.emit({ type: 'project.sync', projectId: id, push });
   }
 
   deleteProject(id: string) {
@@ -542,7 +561,8 @@ export class Store {
       const r = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(`provider.${p}`);
       providers[p] = { ...DEFAULT_PROVIDER_SETTINGS, ...(r ? JSON.parse(String(r.value)) : {}) };
     }
-    return { providers };
+    const g = this.db.prepare('SELECT value FROM settings WHERE key = ?').get('git');
+    return { providers, git: { ...DEFAULT_GIT_SETTINGS, ...(g ? JSON.parse(String(g.value)) : {}) } };
   }
 
   /** Settings safe to show in the UI: secrets replaced by has* flags. */
@@ -553,7 +573,8 @@ export class Store {
       const { apiKey, oauthToken, ...rest } = raw.providers[p];
       providers[p] = { ...rest, hasApiKey: !!apiKey, hasOauthToken: !!oauthToken };
     }
-    return { providers };
+    const { token, ...git } = raw.git;
+    return { providers, git: { ...git, hasToken: !!token } };
   }
 
   /** Secrets: undefined = keep, '' = clear, value = replace. */
@@ -572,6 +593,20 @@ export class Store {
     this.db
       .prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
       .run(`provider.${provider}`, JSON.stringify(next));
+    const settings = this.getSettings();
+    this.emit({ type: 'settings.updated', settings });
+    return settings;
+  }
+
+  updateGitSettings(patch: Partial<GitSettings>): Settings {
+    const next: GitSettings = { ...this.getSettingsRaw().git };
+    for (const k of ['username', 'authorName', 'authorEmail'] as const) if (patch[k] !== undefined) next[k] = patch[k]!;
+    if (patch.token === '') delete next.token;
+    else if (patch.token !== undefined) next.token = patch.token;
+    delete next.hasToken;
+    this.db
+      .prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run('git', JSON.stringify(next));
     const settings = this.getSettings();
     this.emit({ type: 'settings.updated', settings });
     return settings;

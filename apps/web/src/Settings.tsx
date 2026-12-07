@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { AuthMode, Provider, ProviderSettings, ProviderStatus, RunnerStatus, Settings } from '@agent-hub/shared';
+import type { AuthMode, GitSettings, Provider, ProviderSettings, ProviderStatus, RunnerStatus, Settings } from '@agent-hub/shared';
 import type { Api } from './api.ts';
 
 export interface SettingsData {
@@ -54,6 +54,7 @@ export function SettingsView({ api, data, reload }: { api: Api; data: SettingsDa
           <ProviderCard key={p} api={api} provider={p} settings={data.settings.providers[p]} status={r.providers[p]} online={r.online} onSaved={reload} />
         ))}
       </div>
+      <GitCard api={api} git={data.settings.git} onSaved={reload} />
       <p className="muted small">
         Ключи и токены хранятся на хабе и отдаются только runner’у; в интерфейс они не возвращаются. Используйте только официальные CLI —
         извлекать OAuth-токены подписок для сторонних программ запрещено условиями OpenAI и Anthropic.
@@ -263,6 +264,83 @@ function ProviderCard({
           Проверить подключение
         </button>
         <button type="button" className="primary" disabled={!dirty || busy} onClick={() => save()}>
+          Сохранить
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function GitCard({ api, git, onSaved }: { api: Api; git: GitSettings; onSaved: () => void }) {
+  const [form, setForm] = useState(git);
+  const [token, setToken] = useState('');
+  const [msg, setMsg] = useState('');
+  useEffect(() => {
+    setForm(git);
+  }, [git]);
+  const dirty = token !== '' || (['username', 'authorName', 'authorEmail'] as const).some((k) => form[k] !== git[k]);
+  const save = async (extra: Partial<GitSettings> = {}) => {
+    setMsg('');
+    try {
+      await api.req('PUT', '/api/settings/git', {
+        username: form.username.trim(),
+        authorName: form.authorName.trim(),
+        authorEmail: form.authorEmail.trim(),
+        ...(token ? { token: token.trim() } : {}),
+        ...extra,
+      });
+      setToken('');
+      setMsg('Сохранено');
+      onSaved();
+    } catch (e) {
+      setMsg((e as Error).message);
+    }
+  };
+  return (
+    <div className="card git-card">
+      <div>
+        <h3>Git и удалённые репозитории</h3>
+        <div className="muted small">
+          Нужен для клонирования и push приватных репозиториев по HTTPS. Без токена runner использует вход в git на своей машине (Git Credential
+          Manager, SSH-ключи).
+        </div>
+      </div>
+      <div className="row">
+        <label>
+          Токен доступа
+          <input
+            type="password"
+            value={token}
+            onChange={(e) => setToken(e.target.value)}
+            placeholder={git.hasToken ? '•••••••• сохранён — введите, чтобы заменить' : 'GitHub: ghp_… / github_pat_…'}
+            autoComplete="off"
+          />
+          <span className="muted small">GitHub: Settings → Developer settings → Fine-grained token, права Contents: Read and write.</span>
+        </label>
+        <label>
+          Имя пользователя для токена
+          <input value={form.username} onChange={(e) => setForm({ ...form, username: e.target.value })} placeholder="x-access-token" />
+          <span className="muted small">GitHub — x-access-token, GitLab — oauth2.</span>
+        </label>
+      </div>
+      <div className="row">
+        <label>
+          Автор коммитов — имя
+          <input value={form.authorName} onChange={(e) => setForm({ ...form, authorName: e.target.value })} />
+        </label>
+        <label>
+          Автор коммитов — email
+          <input value={form.authorEmail} onChange={(e) => setForm({ ...form, authorEmail: e.target.value })} />
+        </label>
+      </div>
+      {msg && <div className={msg === 'Сохранено' ? 'ok-text small' : 'error small'}>{msg}</div>}
+      <div className="actions">
+        {git.hasToken && (
+          <button type="button" className="ghost danger" onClick={() => confirm('Удалить сохранённый токен Git?') && save({ token: '' })}>
+            Удалить токен
+          </button>
+        )}
+        <button type="button" className="primary" disabled={!dirty} onClick={() => save()}>
           Сохранить
         </button>
       </div>
