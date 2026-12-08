@@ -160,7 +160,14 @@ function summarizeClaude(line: string): string | null {
     }
     return parts.join('\n') || null;
   }
-  if (e.type === 'result') return `— ${e.subtype ?? 'done'}${e.is_error ? ' (error)' : ''}, ${e.num_turns ?? '?'} turns`;
+  if (e.type === 'result') {
+    const err = e.is_error ? [typeof e.result === 'string' ? e.result : '', ...(Array.isArray(e.errors) ? e.errors.map(String) : [])].filter(Boolean).join(' ') : '';
+    return `— ${e.subtype ?? 'done'}${e.is_error ? ' (error)' : ''}, ${e.num_turns ?? '?'} turns${err ? `\n❌ ${short(err, 1000)}` : ''}`;
+  }
+  if (e.type === 'rate_limit_event' && e.rate_limit_info?.status && e.rate_limit_info.status !== 'allowed') {
+    const at = Number(e.rate_limit_info.resetsAt);
+    return `⚠ лимит Claude: ${e.rate_limit_info.status}${at ? `, сброс ${new Date(at > 1e12 ? at : at * 1000).toLocaleString()}` : ''}`;
+  }
   if (e.type === 'system' && e.subtype === 'init') {
     const hub = (e.mcp_servers ?? []).find((s: any) => s.name === 'hub');
     return `• session started (hub MCP: ${hub?.status ?? 'missing'})`;

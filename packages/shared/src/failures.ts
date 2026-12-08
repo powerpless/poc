@@ -19,9 +19,44 @@ const LIMIT =
 const NET =
   /ENOTFOUND|EAI_AGAIN|ECONNREFUSED|ECONNRESET|ETIMEDOUT|EHOSTUNREACH|network (error|is unreachable)|fetch failed|socket hang up|getaddrinfo|stream (disconnected|error)|connection (reset|refused|closed)/i;
 
+/**
+ * The CLIs print JSON event streams. Normal events contain words like "usage", "rate_limit", "limit" (token
+ * counters, informational rate-limit events), so JSON lines are never matched as a whole: only real error
+ * messages are taken from them — Claude's failed "result" text, a REJECTED rate-limit event (with its reset
+ * time), Codex "error" / "turn.failed" messages. Plain text lines (stderr) are kept as they are.
+ */
+export function errorText(output: string): string {
+  const out: string[] = [];
+  for (const raw of output.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line) continue;
+    if (!line.startsWith('{')) {
+      out.push(line);
+      continue;
+    }
+    let e: any;
+    try {
+      e = JSON.parse(line);
+    } catch {
+      out.push(line);
+      continue;
+    }
+    if (e.type === 'result' && e.is_error) {
+      const msg = [typeof e.result === 'string' ? e.result : '', ...(Array.isArray(e.errors) ? e.errors.map(String) : [])].filter(Boolean).join(' ');
+      out.push(msg || `Claude Code: ${e.subtype ?? 'error'}`);
+    } else if (e.type === 'rate_limit_event' && e.rate_limit_info?.status === 'rejected') {
+      const at = Number(e.rate_limit_info.resetsAt);
+      out.push(`usage limit reached${at ? `|${Math.floor(at > 1e12 ? at / 1000 : at)}` : ''} (${e.rate_limit_info.rateLimitType ?? 'limit'})`);
+    } else if (e.type === 'error' || e.type === 'turn.failed') {
+      out.push(String(e.message ?? e.error?.message ?? 'error'));
+    }
+  }
+  return out.join('\n');
+}
+
 /** Classify a failed CLI turn from the tail of its output. */
 export function classifyFailure(output: string, opts: { timedOut?: boolean; exitCode?: number | null } = {}): TurnFailure {
-  const text = output.slice(-6000);
+  const text = errorText(output.slice(-20000)).slice(-6000);
   const line = (re: RegExp) =>
     (
       text
