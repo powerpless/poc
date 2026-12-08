@@ -75,7 +75,7 @@ function createWindow() {
     width: 1400,
     height: 900,
     title: 'Agent Hub',
-    webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true },
+    webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true, plugins: true /* built-in PDF viewer for artifacts */ },
   });
   // External links open in the browser, not inside the app.
   win.webContents.setWindowOpenHandler(({ url }) => {

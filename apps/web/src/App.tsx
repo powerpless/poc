@@ -22,6 +22,7 @@ import { SettingsView, type SettingsData } from './Settings.tsx';
 import { AgentSettings } from './AgentSettings.tsx';
 import { ArtifactsPanel, TYPE_LABEL } from './Artifacts.tsx';
 import { ReviewHistory, reviewState } from './Reviews.tsx';
+import { ArtifactLink, ArtifactViewer, ViewerProvider, type ViewerTarget } from './ArtifactViewer.tsx';
 import { ProfilesView } from './Profiles.tsx';
 import { TemplateSelect, TemplatesView, WorkflowPanel } from './Workflow.tsx';
 
@@ -523,8 +524,25 @@ function ProjectView({
   /** Third column: artifacts (production) or runs. */
   const [side, setSide] = useState<'artifacts' | 'runs'>('artifacts');
   const showArtifacts = production && side === 'artifacts';
+  const [viewer, setViewer] = useState<ViewerTarget | null>(null);
 
   return (
+    <ViewerProvider open={setViewer}>
+    {viewer && (
+      <ArtifactViewer
+        api={api}
+        projectId={p.id}
+        target={viewer}
+        artifacts={artifacts}
+        tasks={tasks}
+        reviews={state.reviews ?? []}
+        approvals={approvals}
+        workflow={state.workflow ?? null}
+        labels={labels}
+        act={act}
+        onClose={() => setViewer(null)}
+      />
+    )}
     <div className="project">
       <header className="phead">
         <div>
@@ -731,6 +749,7 @@ function ProjectView({
         </div>
       </div>
     </div>
+    </ViewerProvider>
   );
 }
 
@@ -763,8 +782,11 @@ function ApprovalCard({
           {a.artifactVersions.map((r, i) => (
             <span key={r.artifactId + r.version}>
               {i > 0 && ', '}
-              <a href={artifactUrl(r.artifactId, r.version)} download>
+              <ArtifactLink artifactId={r.artifactId} version={r.version} approvalId={a.id}>
                 {r.name ?? r.path} v{r.version}
+              </ArtifactLink>
+              <a className="dl-icon" href={artifactUrl(r.artifactId, r.version)} download title="Скачать" aria-label="Скачать">
+                ⤓
               </a>
             </span>
           ))}
@@ -964,7 +986,13 @@ function Tasks({
                   const art = ref && artifacts.find((a) => a.id === ref.artifactId);
                   return (
                     <li key={d}>
-                      <code>{d}</code>
+                      {ref ? (
+                        <ArtifactLink artifactId={ref.artifactId} version={ref.version}>
+                          <code>{d}</code>
+                        </ArtifactLink>
+                      ) : (
+                        <code>{d}</code>
+                      )}
                       {ref && (
                         <span className="small muted">
                           {' '}

@@ -1,6 +1,7 @@
 import { useMemo, useState } from 'react';
 import { ARTIFACT_TYPES, type Artifact, type ArtifactType, type Task } from '@agent-hub/shared';
 import type { Api } from './api.ts';
+import { ArtifactLink } from './ArtifactViewer.tsx';
 
 export const TYPE_LABEL: Record<ArtifactType, string> = {
   TEXT: 'Текст',
@@ -77,6 +78,9 @@ export function ArtifactsPanel({
               <span className="aname">{a.name}</span>
               <span className="tag">v{a.latestVersion}</span>
             </button>
+            <ArtifactLink artifactId={a.id} version={a.latestVersion} className="view-btn">
+              👁 Открыть
+            </ArtifactLink>
             <div className="ameta small muted">
               <span title={a.path}>{a.path}</span>
               {latest && <span>{fmtSize(latest.size)}</span>}
@@ -90,7 +94,9 @@ export function ArtifactsPanel({
                 {a.versions!.map((v) => (
                   <div key={v.id} className="version">
                     <div className="vline">
-                      <strong>v{v.version}</strong>
+                      <ArtifactLink artifactId={a.id} version={v.version}>
+                        <strong>v{v.version}</strong>
+                      </ArtifactLink>
                       <span className="small">{fmtSize(v.size)}</span>
                       <span className="small muted">{fmtDate(v.createdAt)}</span>
                       <span className="small muted">{labels[v.author] ?? v.author}</span>

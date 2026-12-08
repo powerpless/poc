@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import type { Agent, Approval, Artifact, Review, StageStatus, Task, WorkflowStage, WorkflowStageDef, WorkflowState, WorkflowTemplate } from '@agent-hub/shared';
 import type { Api } from './api.ts';
 import { TYPE_LABEL } from './Artifacts.tsx';
+import { ArtifactLink } from './ArtifactViewer.tsx';
 
 export const STAGE_LABEL: Record<StageStatus, string> = {
   PENDING: 'Ожидает',
@@ -196,9 +197,9 @@ function StageDetail({
           {versions.map((v, i) => (
             <span key={v.artifactId}>
               {i > 0 && ', '}
-              <a href={api.artifactUrl(v.artifactId, v.version, true)} download>
+              <ArtifactLink artifactId={v.artifactId} version={v.version} approvalId={approval?.id}>
                 {v.path ?? v.name} v{v.version}
-              </a>
+              </ArtifactLink>
               {art(v.artifactId) && <span className="muted"> ({TYPE_LABEL[art(v.artifactId)!.type]})</span>}
             </span>
           ))}

@@ -1,4 +1,5 @@
 import type { Review, Task } from '@agent-hub/shared';
+import { ArtifactLink } from './ArtifactViewer.tsx';
 
 const DECISION: Record<Review['decision'], { label: string; cls: string }> = {
   APPROVED: { label: 'Утверждено', cls: 'approved' },
@@ -60,10 +61,10 @@ export function ReviewHistory({
                   {r.comments.map((c, i) => (
                     <li key={i}>
                       {c.artifactId && (
-                        <span className="tag">
+                        <ArtifactLink artifactId={c.artifactId} version={c.version} className="tag">
                           {c.artifactId}
                           {c.version ? ` v${c.version}` : ''}
-                        </span>
+                        </ArtifactLink>
                       )}{' '}
                       {c.text}
                     </li>
@@ -77,8 +78,11 @@ export function ReviewHistory({
                 {r.artifactVersions.map((v, i) => (
                   <span key={v.artifactId + v.version}>
                     {i > 0 && ', '}
-                    <a href={artifactUrl(v.artifactId, v.version)} download>
+                    <ArtifactLink artifactId={v.artifactId} version={v.version}>
                       {v.path ?? v.name ?? v.artifactId} v{v.version}
+                    </ArtifactLink>
+                    <a className="dl-icon" href={artifactUrl(v.artifactId, v.version)} download title="Скачать" aria-label="Скачать">
+                      ⤓
                     </a>
                   </span>
                 ))}

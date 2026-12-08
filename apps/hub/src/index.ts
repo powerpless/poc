@@ -11,6 +11,7 @@ import { pipeline } from 'node:stream/promises';
 import { RunnerRpc } from './runner-rpc.ts';
 import { registerProfileFileDownload, registerProfileRoutes } from './profiles-api.ts';
 import { registerWorkflowRoutes } from './workflow-api.ts';
+import { registerArtifactFileRoutes } from './artifact-files.ts';
 import { ElevenLabs, ElevenLabsError } from '@agent-hub/shared/elevenlabs';
 import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
@@ -373,6 +374,7 @@ app.register(async (api) => {
   // ---- profiles & knowledge base
   registerProfileRoutes(api, store, PROFILE_DIR);
   registerWorkflowRoutes(api, store);
+  registerArtifactFileRoutes(null, api, { store, artifactDir: ARTIFACT_DIR, adminToken: ADMIN_TOKEN ?? '', isAdmin: (req) => !!ADMIN_TOKEN && safeEq(bearer(req), ADMIN_TOKEN) });
 
   // ---- artifacts
   api.get('/projects/:id/artifacts', async (req) => {
@@ -511,26 +513,8 @@ app.register(async (api) => {
 
 registerProfileFileDownload(app, store, PROFILE_DIR, (req) => !!ADMIN_TOKEN && safeEq(bearer(req), ADMIN_TOKEN));
 
-// Artifact version download. ?token= because <a href> cannot send headers; ?download=1 forces "save as".
-app.get('/artifacts/:id/versions/:version/file', async (req, reply) => {
-  if (!ADMIN_TOKEN || !safeEq(bearer(req), ADMIN_TOKEN)) return reply.code(401).send({ error: 'unauthorized' });
-  const p = z.object({ id: z.string(), version: z.coerce.number().int().min(1) }).parse(req.params);
-  const v = store.artifacts.getVersion(p.id, p.version);
-  if (!v.storedOnHub) return reply.code(404).send({ error: 'эта версия хранится только на runner’е (больше лимита хаба)' });
-  const file = join(ARTIFACT_DIR, v.projectId, v.sha256);
-  if (!existsSync(file)) return reply.code(404).send({ error: 'file missing on the hub' });
-  const name = v.path.split('/').pop() || `${p.id}-v${p.version}`;
-  const ascii = name.replace(/[^w.-]/g, '_');
-  const dl = (req.query as Record<string, string>).download === '1';
-  return reply
-    .header('content-type', v.mime)
-    .header('content-length', String(v.size))
-    .header('cache-control', 'private, max-age=31536000, immutable')
-    .header('x-content-type-options', 'nosniff')
-    .header('content-security-policy', "default-src 'none'; img-src 'self'; media-src 'self'; style-src 'unsafe-inline'; sandbox")
-    .header('content-disposition', `${dl ? 'attachment' : 'inline'}; filename="${ascii}"; filename*=UTF-8''${encodeURIComponent(name)}`)
-    .send(createReadStream(file));
-});
+// Artifact version files: admin token or a signed link; Range requests; isolation headers per type.
+registerArtifactFileRoutes(app, null, { store, artifactDir: ARTIFACT_DIR, adminToken: ADMIN_TOKEN ?? '', isAdmin: (req) => !!ADMIN_TOKEN && safeEq(bearer(req), ADMIN_TOKEN) });
 
 // Audio files: <audio src> cannot send headers, so the admin token may come as ?token=.
 app.get('/media/:id', async (req, reply) => {

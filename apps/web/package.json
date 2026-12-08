@@ -9,6 +9,8 @@
   },
   "dependencies": {
     "@agent-hub/shared": "*",
+    "dompurify": "^3.5.1",
+    "marked": "^16.4.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

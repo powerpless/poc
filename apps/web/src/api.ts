@@ -51,6 +51,22 @@ export class Api {
     return this.url(`/media/${encodeURIComponent(id)}?token=${encodeURIComponent(this.auth.token)}`);
   }
 
+  private links = new Map<string, { url: string; available: boolean; until: number }>();
+
+  /**
+   * Signed, short-lived URL of one artifact version for <video>/<img>/<iframe> (the admin token never
+   * goes into those URLs). Cached until shortly before it expires.
+   */
+  async artifactLink(id: string, version: number): Promise<{ url: string; available: boolean }> {
+    const key = `${id}@${version}`;
+    const c = this.links.get(key);
+    if (c && c.until > Date.now()) return c;
+    const r = await this.get<{ url: string; expiresAt: string; available: boolean }>(`/api/artifacts/${encodeURIComponent(id)}/versions/${version}/link`);
+    const v = { url: this.url(r.url), available: r.available, until: Date.parse(r.expiresAt) - 10 * 60_000 };
+    this.links.set(key, v);
+    return v;
+  }
+
   /** Download/inline URL of an exact artifact version. */
   artifactUrl(id: string, version: number, download = false) {
     return this.url(
