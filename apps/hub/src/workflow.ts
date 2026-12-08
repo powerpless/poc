@@ -729,7 +729,7 @@ export class WorkflowEngine {
   allowWake(projectId: string, agentRole: Role, reason: string): boolean {
     const s = this.activeState(projectId);
     if (!s) return true;
-    if (reason.startsWith('new message from human')) return true;
+    if (reason.startsWith('new message from human') || reason.startsWith('manual wake')) return true;
     if (s.run.status === 'PENDING' || s.run.status === 'PAUSED') return false;
     const cur = s.stages[s.run.currentIndex];
     if (!cur || !ACTIVE_STAGE.includes(cur.status)) return false;

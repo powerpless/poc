@@ -424,7 +424,7 @@ export class Store {
       if (a.role === 'architect') {
         if (workflowHandled) {
           if (tasks.some((t) => t.status === 'review')) this.wake(projectId, a.name, 'project resumed: review pending work');
-          if (this.unreadCount(a) > 0) this.wake(projectId, a.name, 'unread messages');
+          this.wakeForUnread(projectId, a);
           continue;
         }
         const hasWork = tasks.some((t) => t.status === 'review') || !tasks.length || tasks.every((t) => ['done', 'cancelled'].includes(t.status));
@@ -432,7 +432,7 @@ export class Store {
       } else if (tasks.some((t) => t.assignee === a.name && ['todo', 'in_progress'].includes(t.status))) {
         this.wake(projectId, a.name, 'project resumed: continue assigned tasks');
       }
-      if (this.unreadCount(a) > 0) this.wake(projectId, a.name, 'unread messages');
+      this.wakeForUnread(projectId, a);
     }
   }
 
@@ -621,14 +621,20 @@ export class Store {
     this.emit({ type: 'messages.deleted', projectId, ids: null });
   }
 
-  private unreadCount(agent: Agent): number {
+  /** Messages that arrived while the project was paused. Human ones count as "new message from human" (allowed even before a workflow starts). */
+  private wakeForUnread(projectId: string, a: Agent) {
+    if (this.unreadCount(a, 'human') > 0) this.wake(projectId, a.name, 'new message from human (sent while the project was paused)');
+    else if (this.unreadCount(a) > 0) this.wake(projectId, a.name, 'unread messages');
+  }
+
+  private unreadCount(agent: Agent, sender?: string): number {
     const r = this.db
       .prepare(
         `SELECT COUNT(*) AS n FROM messages m JOIN agents a ON a.id = ?
          WHERE m.project_id = a.project_id AND m.id > a.inbox_cursor
-           AND m.sender != a.name AND (m.recipient = a.name OR m.recipient IS NULL) AND m.sender != 'system'`,
+           AND m.sender != a.name AND (m.recipient = a.name OR m.recipient IS NULL) AND m.sender != 'system'${sender ? ' AND m.sender = ?' : ''}`,
       )
-      .get(agent.id)!;
+      .get(...(sender ? [agent.id, sender] : [agent.id]))!;
     return Number(r.n);
   }
 
