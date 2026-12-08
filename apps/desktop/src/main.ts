@@ -9,6 +9,8 @@ import { Runner } from '@agent-hub/runner';
 interface Config {
   hubUrl: string;
   token: string;
+  /** HUB_RUNNER_TOKEN of the hub (empty = legacy: the admin token). */
+  runnerToken: string;
   workspace: string;
   runnerEnabled: boolean;
 }
@@ -17,6 +19,7 @@ const configPath = () => join(app.getPath('userData'), 'config.json');
 const defaults = (): Config => ({
   hubUrl: 'http://localhost:8787',
   token: '',
+  runnerToken: '',
   workspace: join(app.getPath('documents'), 'AgentHub'),
   runnerEnabled: true,
 });
@@ -44,7 +47,7 @@ function startRunner(c: Config) {
   mkdirSync(c.workspace, { recursive: true });
   runner = new Runner({
     hubUrl: c.hubUrl,
-    token: c.token,
+    token: c.runnerToken || c.token,
     workspace: c.workspace,
     log: (m) => {
       const line = `${new Date().toLocaleTimeString()} ${m}`;
@@ -63,10 +66,15 @@ function showSettings() {
 async function showHub(c: Config) {
   if (!win) return;
   await win.loadURL(c.hubUrl);
-  // Hand the token to the web UI so the user does not have to log in again.
+  // Exchange the admin token for a session cookie (HttpOnly) so the user does not have to log in again.
+  // The token itself is not stored in the page.
   await win.webContents.executeJavaScript(
-    `(() => { const k = 'agent-hub.auth'; const want = ${JSON.stringify(JSON.stringify({ hubUrl: '', token: c.token }))};
-       if (localStorage.getItem(k) !== want) { localStorage.setItem(k, want); location.reload(); } })()`,
+    `(async () => {
+       const s = await fetch('/auth/session', { credentials: 'same-origin' }).then((r) => r.json()).catch(() => ({}));
+       if (s.authenticated) return;
+       const r = await fetch('/auth/login', { method: 'POST', credentials: 'same-origin', headers: { 'content-type': 'application/json', 'x-agent-hub-csrf': '1' }, body: JSON.stringify({ token: ${JSON.stringify(c.token)} }) });
+       if (r.ok) location.reload();
+     })()`,
   );
 }
 

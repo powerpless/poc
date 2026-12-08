@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { ELEVENLABS_FORMATS } from '@agent-hub/shared';
 import type { AuthMode, ElevenLabsSettings, GitSettings, Provider, ProviderAction, ProviderSettings, ProviderStatus, RunnerStatus, Settings } from '@agent-hub/shared';
+import { SessionsCard, WorkstationCard } from './Workstation.tsx';
 import type { Api } from './api.ts';
 
 export interface SettingsData {
@@ -50,6 +51,8 @@ export function SettingsView({ api, data, reload }: { api: Api; data: SettingsDa
           </div>
         </div>
       </div>
+      <WorkstationCard runner={r} />
+      <SessionsCard api={api} />
       <div className="providers">
         {(['codex', 'claude'] as Provider[]).map((p) => (
           <ProviderCard key={p} api={api} provider={p} settings={data.settings.providers[p]} status={r.providers[p]} online={r.online} onSaved={reload} />

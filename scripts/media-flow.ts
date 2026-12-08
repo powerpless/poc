@@ -143,7 +143,7 @@ try {
   const speech = state.media.find((m: any) => m.kind === 'speech');
   assert(speech.path === 'audio/intro.mp3' && speech.chars === 'Привет! Это тест озвучки.'.length && speech.voice === 'Anna', 'media metadata stored');
   assert(state.messages.some((m: any) => m.mediaId === speech.id && m.from === 'claude'), 'chat message carries the player');
-  const file = await fetch(`${BASE}/media/${speech.id}?token=${ADMIN}`);
+  const file = await fetch(`${BASE}/media/${speech.id}`, { headers: { authorization: `Bearer ${ADMIN}` } });
   assert(file.status === 200 && file.headers.get('content-type') === 'audio/mpeg' && Buffer.from(await file.arrayBuffer()).equals(FAKE_MP3), 'audio served for playback');
   assert((await fetch(`${BASE}/media/${speech.id}`)).status === 401, 'audio requires the token');
 

@@ -100,13 +100,12 @@ export function ArtifactsPanel({
                       <span className="small">{fmtSize(v.size)}</span>
                       <span className="small muted">{fmtDate(v.createdAt)}</span>
                       <span className="small muted">{labels[v.author] ?? v.author}</span>
-                      {v.storedOnHub ? (
-                        <a className="small dl" href={api.artifactUrl(a.id, v.version, true)} download>
-                          скачать
-                        </a>
-                      ) : (
-                        <span className="small muted" title="Больше лимита хаба — файл хранится только на runner’е">
-                          только на runner’е
+                      <a className="small dl" href={api.artifactUrl(a.id, v.version, true)} download>
+                        скачать
+                      </a>
+                      {!v.storedOnHub && (
+                        <span className="small muted" title="Больше лимита хаба — файл хранится на runner’е и передаётся потоком по запросу">
+                          на runner’е
                         </span>
                       )}
                     </div>

@@ -246,9 +246,9 @@ export function registerProfileRoutes(api: FastifyInstance, store: Store, dir: s
 }
 
 /** Public (token in query) download of a reference file for the browser. */
-export function registerProfileFileDownload(app: FastifyInstance, store: Store, dir: string, isAdmin: (req: FastifyRequest) => boolean) {
+export function registerProfileFileDownload(app: FastifyInstance, store: Store, dir: string, isAdmin: (req: FastifyRequest) => boolean | Promise<boolean>) {
   app.get('/profile-files/:id', async (req, reply) => {
-    if (!isAdmin(req)) return reply.code(401).send({ error: 'unauthorized' });
+    if (!(await isAdmin(req))) return reply.code(401).send({ error: 'unauthorized' });
     const f = store.kb.getFile((req.params as any).id);
     const p = blob(dir, f.profileId, f.sha256);
     if (!existsSync(p)) return reply.code(404).send({ error: 'file missing' });

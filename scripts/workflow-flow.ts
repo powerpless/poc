@@ -89,7 +89,7 @@ try {
   await runner.start();
   await until(async () => (await api('GET', '/api/settings')).runner.online, 'runner');
   const events: HubEvent[] = [];
-  const ws = new WebSocket(`${BASE.replace('http', 'ws')}/ws?token=${ADMIN}`);
+  const ws = new (WebSocket as any)(`${BASE.replace('http', 'ws')}/ws`, { headers: { authorization: `Bearer ${ADMIN}` } }) as WebSocket;
   ws.onmessage = (e) => events.push(JSON.parse(String(e.data)));
   await new Promise((r) => (ws.onopen = r));
 

@@ -26,7 +26,11 @@
     "test:knowledge": "tsx scripts/knowledge-flow.ts",
     "test:workflow": "tsx scripts/workflow-flow.ts && tsx scripts/workflow-rules.ts",
     "test:viewer": "tsx scripts/viewer-flow.ts",
-    "test:tools": "tsx scripts/tools-flow.ts"
+    "test:tools": "tsx scripts/tools-flow.ts",
+    "test:remote": "tsx scripts/remote-flow.ts",
+    "supervisor": "node scripts/supervisor.mjs run",
+    "supervisor:stop": "node scripts/supervisor.mjs stop",
+    "status": "node scripts/supervisor.mjs status"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

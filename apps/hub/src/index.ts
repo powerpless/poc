@@ -13,6 +13,8 @@ import { registerProfileFileDownload, registerProfileRoutes } from './profiles-a
 import { registerWorkflowRoutes } from './workflow-api.ts';
 import { registerArtifactFileRoutes } from './artifact-files.ts';
 import { registerToolRoutes } from './tools-api.ts';
+import { Auth, safeEq as safeTokenEq, headerToken, isLocalRequest, loadAuthConfig } from './auth.ts';
+import { RunnerStreams } from './runner-stream.ts';
 import { ElevenLabs, ElevenLabsError } from '@agent-hub/shared/elevenlabs';
 import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
@@ -43,7 +45,13 @@ const db = openDb(DB_PATH);
 db.exec(`UPDATE agents SET state = 'queued' WHERE state = 'running'; UPDATE runs SET status = 'error', finished_at = datetime('now') WHERE status = 'running';`);
 const store = new Store(db);
 
-const app = Fastify({ logger: { level: process.env.LOG_LEVEL ?? 'info' }, bodyLimit: 5 * 1024 * 1024 });
+// Behind cloudflared / a reverse proxy on this machine or a private network: trust its X-Forwarded-* headers.
+const TRUST_PROXY = process.env.HUB_TRUST_PROXY ?? 'loopback,uniquelocal';
+const app = Fastify({
+  logger: { level: process.env.LOG_LEVEL ?? 'info', redact: ['req.headers.authorization', 'req.headers.cookie', 'req.headers["cf-access-jwt-assertion"]'] },
+  bodyLimit: 5 * 1024 * 1024,
+  trustProxy: TRUST_PROXY === 'false' ? false : TRUST_PROXY === 'true' ? true : TRUST_PROXY.split(',').map((x) => x.trim()),
+});
 await app.register(websocket);
 // Accept an empty JSON body (e.g. DELETE/POST without payload from generic clients).
 // Binary uploads (artifact blobs) are streamed, never buffered.
@@ -61,20 +69,27 @@ app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body,
 
 // ------------------------------------------------------------------ auth
 
-const safeEq = (a: string, b: string) => {
-  const x = Buffer.from(a);
-  const y = Buffer.from(b);
-  return x.length === y.length && timingSafeEqual(x, y);
-};
-const bearer = (req: FastifyRequest) => {
-  const h = req.headers.authorization ?? '';
-  if (h.startsWith('Bearer ')) return h.slice(7).trim();
-  const q = (req.query as Record<string, string> | undefined)?.token;
-  return q ?? '';
-};
+const auth = new Auth(db, loadAuthConfig());
+if (auth.legacyRunnerToken) {
+  console.warn('[hub] HUB_RUNNER_TOKEN is not set — the runner uses the admin token. Set a separate HUB_RUNNER_TOKEN (and HUB_TOKEN on the runner) to split the permissions.');
+}
+const unauthorized = (reply: FastifyReply, error = 'unauthorized') => reply.code(401).send({ error });
+/** Admin (session / bearer header / Access-gated); cookie sessions also need the CSRF header for changes. */
 const requireAdmin = async (req: FastifyRequest, reply: FastifyReply) => {
-  if (!ADMIN_TOKEN || !safeEq(bearer(req), ADMIN_TOKEN)) return reply.code(401).send({ error: 'unauthorized' });
+  const gate = await auth.cfGate(req);
+  if (gate) return unauthorized(reply, gate);
+  const p = await auth.admin(req);
+  if (!p || p.role !== 'admin') return unauthorized(reply);
+  if (p.via === 'session' && !auth.csrfOk(req)) return reply.code(403).send({ error: 'missing CSRF header (x-agent-hub-csrf)' });
+  (req as any).principal = p;
 };
+/** Runner endpoints: runner token, and only from this machine unless HUB_REMOTE_RUNNER=1. */
+const requireRunner = async (req: FastifyRequest, reply: FastifyReply) => {
+  if (!auth.cfg.remoteRunner && !isLocalRequest(req as any)) return reply.code(403).send({ error: 'runner endpoints are local-only (set HUB_REMOTE_RUNNER=1 for a remote runner)' });
+  if (!auth.runner(req)) return unauthorized(reply);
+};
+/** Files opened by <img>/<video>/<a download>: session cookie or bearer header (never ?token=). */
+const isAdminRequest = async (req: FastifyRequest) => !!(await auth.admin(req));
 
 app.setErrorHandler((err, _req, reply) => {
   if (err instanceof HubError) return reply.code(err.status).send({ error: err.message });
@@ -89,17 +104,26 @@ const sockets = new Set<{ send: (s: string) => void }>();
 const runnerSockets = new Set<{ send: (s: string) => void }>();
 const runnerRpc = new RunnerRpc(runnerSockets);
 store.tools.ingest = (projectId, path) => runnerRpc.ingest(projectId, path);
+const runnerStreams = new RunnerStreams(runnerSockets);
 const SHA_RE = /^[a-f0-9]{64}$/;
 store.on((e: HubEvent) => {
   const payload = JSON.stringify(e);
   for (const s of sockets) s.send(payload);
 });
 
-app.get('/ws', { websocket: true }, (socket, req) => {
-  if (!ADMIN_TOKEN || !safeEq(bearer(req), ADMIN_TOKEN)) {
-    socket.close(4401, 'unauthorized');
-    return;
-  }
+// Checked before the upgrade: runner → runner token in the Authorization header (local-only by default);
+// browser → session cookie + same-site Origin; scripts → admin bearer header. Tokens in the URL are refused.
+const wsAuth = async (req: FastifyRequest, reply: FastifyReply) => {
+  const role = (req.query as Record<string, string>)?.role;
+  if ((req.query as Record<string, string>)?.token) return unauthorized(reply, 'tokens in the URL are not accepted — use the Authorization header or a session');
+  if (role === 'runner') return requireRunner(req, reply);
+  const gate = await auth.cfGate(req);
+  if (gate) return unauthorized(reply, gate);
+  const p = await auth.admin(req);
+  if (!p || p.role !== 'admin') return unauthorized(reply);
+  if (p.via === 'session' && !auth.originOk(req)) return reply.code(403).send({ error: 'cross-site WebSocket refused' });
+};
+app.get('/ws', { websocket: true, preValidation: wsAuth }, (socket, req) => {
   sockets.add(socket);
   const isRunner = (req.query as Record<string, string>)?.role === 'runner';
   if (isRunner) runnerSockets.add(socket);
@@ -126,8 +150,48 @@ const branchSchema = z.string().trim().regex(/^(?!-)[A-Za-z0-9._\/-]{1,100}$/, '
 
 app.get('/api/health', async () => ({ ok: true }));
 
+// ------------------------------------------------------------- browser auth
+// Login exchanges the admin token for a server-side session (HttpOnly, SameSite=Strict, Secure behind
+// HTTPS); the token is not kept in the browser. Cloudflare Access identities (verified JWT) get a session
+// without the token when CF_ACCESS_* is configured.
+app.post('/auth/login', async (req, reply) => {
+  const gate = await auth.cfGate(req);
+  if (gate) return unauthorized(reply, gate);
+  const wait = auth.loginBlocked(req.ip);
+  if (wait) return reply.code(429).header('retry-after', String(wait)).send({ error: `слишком много попыток входа — повторите через ${Math.ceil(wait / 60)} мин` });
+  const { token } = z.object({ token: z.string().max(500) }).parse(req.body ?? {});
+  if (!auth.cfg.adminToken || !safeTokenEq(token, auth.cfg.adminToken)) {
+    auth.loginFailed(req.ip);
+    return unauthorized(reply, 'неверный токен');
+  }
+  auth.loginOk(req.ip);
+  auth.createSession(req, reply, 'admin', 'token');
+  return { ok: true, user: 'admin' };
+});
+app.post('/auth/logout', async (req, reply) => {
+  const s = auth.session(req);
+  if (s) auth.deleteSession(s.id);
+  auth.clearCookie(req, reply);
+  return { ok: true };
+});
+app.get('/auth/session', async (req, reply) => {
+  const cfConfigured = !!auth.cf;
+  const gate = await auth.cfGate(req);
+  if (gate) return { authenticated: false, cfAccess: cfConfigured, error: gate };
+  const s = auth.session(req);
+  if (s) return { authenticated: true, user: s.user, method: s.method, cfAccess: cfConfigured };
+  if (auth.cf) {
+    const id = await auth.cfIdentity(req);
+    if (id && 'email' in id) {
+      auth.createSession(req, reply, id.email, 'cf-access');
+      return { authenticated: true, user: id.email, method: 'cf-access', cfAccess: true };
+    }
+  }
+  return { authenticated: false, cfAccess: cfConfigured };
+});
+
 app.register(async (api) => {
-  api.addHook('onRequest', requireAdmin);
+  api.addHook('onRequest', async (req, reply) => (req.url.startsWith('/api/runner/') ? requireRunner(req, reply) : requireAdmin(req, reply)));
 
   api.get('/projects', async () => store.listProjects());
 
@@ -377,7 +441,7 @@ app.register(async (api) => {
   registerProfileRoutes(api, store, PROFILE_DIR);
   registerWorkflowRoutes(api, store);
   registerToolRoutes(api, store);
-  registerArtifactFileRoutes(null, api, { store, artifactDir: ARTIFACT_DIR, adminToken: ADMIN_TOKEN ?? '', isAdmin: (req) => !!ADMIN_TOKEN && safeEq(bearer(req), ADMIN_TOKEN) });
+  registerArtifactFileRoutes(null, api, { store, artifactDir: ARTIFACT_DIR, adminToken: ADMIN_TOKEN ?? '', isAdmin: isAdminRequest, gate: (req) => auth.cfGate(req), streamFromRunner: (req, reply, v, range, partial) => runnerStreams.serve(req, reply, v, range, partial) });
 
   // ---- artifacts
   api.get('/projects/:id/artifacts', async (req) => {
@@ -387,6 +451,26 @@ app.register(async (api) => {
   });
 
   api.get('/runner/settings', async () => store.getSettingsRaw());
+  // Runner-scoped project access (the runner never uses the admin API).
+  api.get('/runner/projects', async () => store.listProjects());
+  api.get('/runner/projects/:id', async (req) => store.getState((req.params as any).id));
+  api.patch('/runner/projects/:id', async (req) => {
+    const b = z.object({ repoPath: z.string().max(1000).optional(), baseBranch: branchSchema.optional() }).parse(req.body);
+    return store.updateProject((req.params as any).id, b);
+  });
+  api.get('/runner/production-tools', async () => store.tools.listTools());
+  api.put('/runner/streams/:id', async (req, reply) => runnerStreams.accept((req.params as any).id, req, reply));
+
+  // Sessions (browser logins) — list / revoke.
+  api.get('/auth/sessions', async (req) => auth.listSessions((req as any).principal?.sessionId));
+  api.delete('/auth/sessions/:id', async (req) => {
+    auth.deleteSession((req.params as any).id);
+    return { ok: true };
+  });
+  api.post('/auth/sessions/revoke-others', async (req) => {
+    auth.deleteAllSessions((req as any).principal?.sessionId);
+    return { ok: true };
+  });
   /** Profile + relevant knowledge + current tasks for one agent turn (built fresh every turn). */
   api.get('/runner/projects/:id/context/:agent', async (req) => {
     const p = req.params as any;
@@ -488,7 +572,8 @@ app.register(async (api) => {
     return store.postMessage((req.params as any).id, 'system', b.to ?? null, b.body, null, false);
   });
   api.post('/runner/status', async (req) => {
-    store.setRunnerStatus({ ...(req.body as any), online: true });
+    const b = req.body as any;
+    store.setRunnerStatus({ ...b, online: true, ...(b?.metrics ? { heartbeatAt: new Date().toISOString() } : {}) });
     return { ok: true };
   });
   api.get('/runner/projects/:id/agents', async (req) => store.listAgentsWithTokens((req.params as any).id));
@@ -514,14 +599,14 @@ app.register(async (api) => {
   });
 }, { prefix: '/api' });
 
-registerProfileFileDownload(app, store, PROFILE_DIR, (req) => !!ADMIN_TOKEN && safeEq(bearer(req), ADMIN_TOKEN));
+registerProfileFileDownload(app, store, PROFILE_DIR, isAdminRequest);
 
 // Artifact version files: admin token or a signed link; Range requests; isolation headers per type.
-registerArtifactFileRoutes(app, null, { store, artifactDir: ARTIFACT_DIR, adminToken: ADMIN_TOKEN ?? '', isAdmin: (req) => !!ADMIN_TOKEN && safeEq(bearer(req), ADMIN_TOKEN) });
+registerArtifactFileRoutes(app, null, { store, artifactDir: ARTIFACT_DIR, adminToken: ADMIN_TOKEN ?? '', isAdmin: isAdminRequest, gate: (req) => auth.cfGate(req), streamFromRunner: (req, reply, v, range, partial) => runnerStreams.serve(req, reply, v, range, partial) });
 
 // Audio files: <audio src> cannot send headers, so the admin token may come as ?token=.
 app.get('/media/:id', async (req, reply) => {
-  if (!ADMIN_TOKEN || !safeEq(bearer(req), ADMIN_TOKEN)) return reply.code(401).send({ error: 'unauthorized' });
+  if (!(await isAdminRequest(req))) return unauthorized(reply);
   const { media, file } = store.getMediaFile((req.params as any).id);
   const data = await readFile(join(MEDIA_DIR, file)).catch(() => null);
   if (!data) return reply.code(404).send({ error: 'file missing' });
@@ -537,7 +622,9 @@ app.get('/media/:id', async (req, reply) => {
 // Stateless Streamable HTTP: each request authenticates with the agent's token.
 
 app.post('/mcp', async (req, reply) => {
-  const agent = store.agentByToken(bearer(req));
+  // Agents' CLIs run on the runner machine: MCP is not exposed through the tunnel / proxy.
+  if (!auth.cfg.remoteRunner && !isLocalRequest(req as any)) return reply.code(403).send({ jsonrpc: '2.0', error: { code: -32001, message: 'MCP is local-only' }, id: null });
+  const agent = store.agentByToken(headerToken(req));
   if (!agent) return reply.code(401).send({ jsonrpc: '2.0', error: { code: -32001, message: 'invalid agent token' }, id: null });
   const server = buildMcpServer(store, agent, {
     ingest: (projectId, path) => runnerRpc.ingest(projectId, path),
@@ -591,3 +678,23 @@ if (existsSync(WEB_DIST)) {
 }
 
 await app.listen({ port: PORT, host: HOST });
+
+// Graceful shutdown: signals (console) or "shutdown" on stdin (the Windows supervisor — no signals there).
+let closing = false;
+const shutdown = async (why: string) => {
+  if (closing) return;
+  closing = true;
+  app.log.info(`shutting down (${why})`);
+  const force = setTimeout(() => process.exit(0), 8000);
+  force.unref();
+  await app.close().catch(() => {});
+  try {
+    db.close();
+  } catch {}
+  process.exit(0);
+};
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGBREAK'] as const) process.on(sig, () => void shutdown(sig));
+if (process.env.AGENT_HUB_SUPERVISED === '1') {
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (d) => String(d).includes('shutdown') && void shutdown('supervisor'));
+}

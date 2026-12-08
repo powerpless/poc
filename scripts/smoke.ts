@@ -56,7 +56,7 @@ try {
   // Socket to observe wake events, like a runner would.
   const wakes: string[] = [];
   const merges: any[] = [];
-  const ws = new WebSocket(`${BASE.replace('http', 'ws')}/ws?token=${ADMIN}`);
+  const ws = new (WebSocket as any)(`${BASE.replace('http', 'ws')}/ws`, { headers: { authorization: `Bearer ${ADMIN}` } }) as WebSocket;
   ws.onmessage = (ev) => {
     const e = JSON.parse(String(ev.data));
     if (e.type === 'agent.wake') wakes.push(e.agent);

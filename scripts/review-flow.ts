@@ -102,7 +102,7 @@ const runner = new Runner({
 try {
   await until(() => fetch(`${BASE}/api/health`).then((r) => r.ok), 'hub');
   const events: HubEvent[] = [];
-  const ws = new WebSocket(`${BASE.replace('http', 'ws')}/ws?token=${ADMIN}`);
+  const ws = new (WebSocket as any)(`${BASE.replace('http', 'ws')}/ws`, { headers: { authorization: `Bearer ${ADMIN}` } }) as WebSocket;
   ws.onmessage = (e) => events.push(JSON.parse(String(e.data)));
   await new Promise((r) => (ws.onopen = r));
   await runner.start();

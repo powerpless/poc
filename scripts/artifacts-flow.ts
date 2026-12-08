@@ -84,7 +84,7 @@ const tool = async (token: string, name: string, args: Record<string, unknown> =
   return { text: res.content[0].text as string, isError: !!res.isError };
 };
 const download = async (id: string, v: number) => {
-  const r = await fetch(`${BASE}/artifacts/${id}/versions/${v}/file?token=${ADMIN}&download=1`);
+  const r = await fetch(`${BASE}/artifacts/${id}/versions/${v}/file?download=1`, { headers: { authorization: `Bearer ${ADMIN}` } });
   return { status: r.status, body: Buffer.from(await r.arrayBuffer()), headers: r.headers };
 };
 
@@ -92,7 +92,7 @@ const runner = new Runner({ hubUrl: BASE, token: ADMIN, workspace: WS, log: LIVE
 try {
   await until(() => fetch(`${BASE}/api/health`).then((r) => r.ok), 'hub');
   const events: HubEvent[] = [];
-  const ws = new WebSocket(`${BASE.replace('http', 'ws')}/ws?token=${ADMIN}`);
+  const ws = new (WebSocket as any)(`${BASE.replace('http', 'ws')}/ws`, { headers: { authorization: `Bearer ${ADMIN}` } }) as WebSocket;
   ws.onmessage = (e) => events.push(JSON.parse(String(e.data)));
   await new Promise((r) => (ws.onopen = r));
   await runner.start();
@@ -171,7 +171,8 @@ try {
   const cover = arts.find((x: any) => x.path === 'images/cover.png');
   const clip = arts.find((x: any) => x.path === 'video/clip.mp4');
   assert((await download(cover.id, 1)).body.equals(img) && cover.versions[0].mime === 'image/png', 'binary upload streamed and verified (1 MB)');
-  assert(!clip.versions[0].storedOnHub && clip.versions[0].sha256 === sha(big) && (await download(clip.id, 1)).status === 404, `over the hub limit (${HUB_LIMIT_MB} MB): metadata kept, file stays on the runner`);
+  const streamed = await download(clip.id, 1);
+  assert(!clip.versions[0].storedOnHub && clip.versions[0].sha256 === sha(big) && streamed.status === 200 && sha(streamed.body) === sha(big), `over the hub limit (${HUB_LIMIT_MB} MB): file stays on the runner and is streamed from it on demand`);
   assert((await api('GET', `${P}/artifacts?type=IMAGE`)).length === 1 && (await api('GET', `${P}/artifacts?taskId=${task.id}`)).length === 1, 'filter by type and task');
   assert((await tool(gpt, 'list_artifacts', { type: 'VIDEO' })).text.includes('video/clip.mp4'), 'list_artifacts with type filter');
 

@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
 import { hostname } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -10,6 +10,9 @@ import {
   type AgentWithToken,
   type AgentContextBundle,
   type ArtifactIngestRequest,
+  type ArtifactStreamRequest,
+  type RunnerMetrics,
+
   type ReferenceFetchRequest,
   type GitSettings,
   type HubEvent,
@@ -22,7 +25,12 @@ import {
 } from '@agent-hub/shared';
 import { buildEnv, checkStatus, login, logout, testConnection, type Streamed } from './providers.ts';
 import { buildInvocation } from './agents.ts';
-import { ToolRunner } from './tools.ts';
+import { ToolRunner, findCommand, killTree } from './tools.ts';
+import { cpus, freemem, loadavg, totalmem } from 'node:os';
+import { statfs, stat } from 'node:fs/promises';
+import { createReadStream } from 'node:fs';
+import { Readable } from 'node:stream';
+import { isAbsolute, relative } from 'node:path';
 import { MediaMcpHost } from './media-mcp.ts';
 import { ensureWorkdir } from './workdir.ts';
 import { downloadReference, fileBody, ingestFile } from './artifacts.ts';
@@ -98,11 +106,122 @@ export class Runner {
   stop() {
     this.stopped = true;
     this.tools.stop();
+    // Agent CLIs must not outlive the runner (they would keep running unsupervised).
+    for (const c of this.children) killTree(c);
+    if (this.hbTimer) clearInterval(this.hbTimer);
     this.ws?.close();
     this.media.stop();
   }
 
   private secretCache: string[] | null = null;
+  /** Agent CLI processes of running turns. */
+  private children = new Set<ChildProcess>();
+  private readonly startedAt = Date.now();
+  private conn = { connectedAt: null as string | null, reconnects: 0, lastError: '', lastErrorAt: null as string | null };
+  private hbTimer: ReturnType<typeof setInterval> | null = null;
+  private cpuPrev = cpus().map((c) => c.times);
+
+  private noteError(msg: string) {
+    this.conn.lastError = msg.slice(0, 500);
+    this.conn.lastErrorAt = new Date().toISOString();
+  }
+
+  /** CPU usage since the previous sample (all cores). */
+  private cpuUsage(): number | null {
+    const now = cpus().map((c) => c.times);
+    let idle = 0;
+    let total = 0;
+    now.forEach((t, i) => {
+      const p = this.cpuPrev[i];
+      if (!p) return;
+      idle += t.idle - p.idle;
+      total += t.user - p.user + (t.nice - p.nice) + (t.sys - p.sys) + (t.irq - p.irq) + (t.idle - p.idle);
+    });
+    this.cpuPrev = now;
+    return total > 0 ? Math.round((1 - idle / total) * 1000) / 10 : null;
+  }
+
+  private async metrics(): Promise<RunnerMetrics> {
+    const c = cpus();
+    let disk: RunnerMetrics['disk'] = null;
+    try {
+      const st = await statfs(this.opts.workspace);
+      disk = { path: this.opts.workspace, freeMb: Math.round((st.bavail * st.bsize) / 1048576), totalMb: Math.round((st.blocks * st.bsize) / 1048576) };
+    } catch {}
+    const gpus: RunnerMetrics['gpus'] = [];
+    const smi = findCommand('nvidia-smi');
+    if (smi) {
+      const r = spawnSync(smi, ['--query-gpu=name,utilization.gpu,memory.used,memory.total', '--format=csv,noheader,nounits'], { encoding: 'utf8', timeout: 5000, windowsHide: true });
+      for (const line of String(r.stdout ?? '').trim().split('\n').filter(Boolean)) {
+        const [name, util, used, total] = line.split(',').map((x) => x.trim());
+        const num = (x: string) => (x !== '' && Number.isFinite(Number(x)) ? Number(x) : null);
+        gpus.push({ name, utilPct: num(util), memUsedMb: num(used), memTotalMb: num(total) });
+      }
+    }
+    const active = [...this.slots.entries()].filter(([, sl]) => sl.running).map(([k]) => k);
+    const queued = [...this.slots.values()].reduce((n, sl) => n + sl.pending.length, 0);
+    const profile = process.env.USERPROFILE ?? process.env.HOME ?? '';
+    const machineAccount = /\$$/.test(process.env.USERNAME ?? '');
+    const session: RunnerMetrics['session'] =
+      process.platform === 'win32' ? (/systemprofile|ServiceProfiles/i.test(profile) || machineAccount ? 'service' : 'interactive') : profile ? 'interactive' : 'unknown';
+    return {
+      version: process.env.npm_package_version ?? 'dev',
+      uptimeSec: Math.round((Date.now() - this.startedAt) / 1000),
+      session,
+      cpu: { model: c[0]?.model?.trim() ?? '', cores: c.length, usagePct: this.cpuUsage(), load1: process.platform === 'win32' ? null : loadavg()[0] },
+      memory: { totalMb: Math.round(totalmem() / 1048576), freeMb: Math.round(freemem() / 1048576) },
+      gpus,
+      disk,
+      agents: { active, queued },
+      tools: this.tools.stats(),
+      connection: { ...this.conn },
+    };
+  }
+
+  /** Every 15 s while connected: liveness + workstation metrics. */
+  private async heartbeat() {
+    const send = async () => {
+      try {
+        await this.api('POST', '/api/runner/status', { host: hostname(), platform: process.platform, metrics: await this.metrics() });
+      } catch (e) {
+        this.noteError(`heartbeat: ${(e as Error).message}`);
+      }
+    };
+    await send();
+    if (!this.hbTimer) this.hbTimer = setInterval(() => void (this.conn.connectedAt && send()), Number(process.env.RUNNER_HEARTBEAT_MS ?? 15_000));
+  }
+
+  /** Hub request: stream a byte range of a version kept only here (bigger than the hub limit). */
+  private async streamArtifact(r: ArtifactStreamRequest) {
+    const url = `${this.opts.hubUrl.replace(/\/$/, '')}/api/runner/streams/${r.requestId}`;
+    const auth = { authorization: `Bearer ${this.opts.token}` };
+    try {
+      const p = await this.project(r.projectId);
+      if (p.kind !== 'production') throw new Error('not a production project');
+      const wd = await this.workdirFor(p);
+      const rel = String(r.snapshotPath).replace(/\\/g, '/');
+      if (!rel.startsWith('.agent-hub/versions/') || rel.includes('..')) throw new Error('bad snapshot path');
+      const abs = resolve(wd, rel);
+      const back = relative(wd, abs);
+      if (back.startsWith('..') || isAbsolute(back)) throw new Error('bad snapshot path');
+      const st = await stat(abs);
+      if (st.size !== r.size) throw new Error('snapshot size differs from the registered version');
+      if (r.start < 0 || r.end >= r.size || r.start > r.end) throw new Error('bad range');
+      const body = Readable.toWeb(createReadStream(abs, { start: r.start, end: r.end }));
+      const res = await fetch(url, {
+        method: 'PUT',
+        headers: { ...auth, 'content-type': 'application/octet-stream', 'content-length': String(r.end - r.start + 1) },
+        body: body as any,
+        duplex: 'half',
+      } as RequestInit);
+      await res.arrayBuffer().catch(() => {});
+    } catch (e) {
+      // The browser went away (the hub aborted the upload), or the file is unavailable.
+      if (!/aborted|terminated|socket|ECONNRESET|other side closed/i.test((e as Error).message)) {
+        await fetch(url, { method: 'PUT', headers: { ...auth, 'content-type': 'application/octet-stream', 'x-stream-error': encodeURIComponent((e as Error).message) }, body: '' }).catch(() => {});
+      }
+    }
+  }
   /** Production tools (local queue; state on the hub). */
   private tools = new ToolRunner({
     api: (m, p, b) => this.api(m, p, b),
@@ -131,11 +250,14 @@ export class Runner {
 
   private connect() {
     if (this.stopped) return;
-    const url = this.opts.hubUrl.replace(/^http/, 'ws').replace(/\/$/, '') + `/ws?role=runner&token=${encodeURIComponent(this.opts.token)}`;
-    const ws = new WebSocket(url);
+    const url = this.opts.hubUrl.replace(/^http/, 'ws').replace(/\/$/, '') + '/ws?role=runner';
+    // Token in the Authorization header — never in the URL.
+    const ws = new (WebSocket as any)(url, { headers: { authorization: `Bearer ${this.opts.token}` } }) as WebSocket;
     this.ws = ws;
     ws.onopen = () => {
       this.log(`connected to ${this.opts.hubUrl}`);
+      this.conn.connectedAt = new Date().toISOString();
+      void this.heartbeat();
       this.resume().catch((e) => this.log(`resume failed: ${e.message}`));
       this.reportStatus().catch((e) => this.log(`status failed: ${e.message}`));
       this.tools.reconcile().catch((e) => this.log(`tools reconcile failed: ${e.message}`));
@@ -156,19 +278,22 @@ export class Runner {
         this.stopped = true;
         return;
       }
+      this.conn.reconnects++;
+      this.conn.connectedAt = null;
+      if (ev.code !== 1000) this.noteError(`соединение с хабом закрыто (код ${ev.code}${ev.reason ? `: ${ev.reason}` : ''})`);
       this.log('disconnected, retrying in 3s');
       setTimeout(() => this.connect(), 3000);
     };
-    ws.onerror = () => {};
+    ws.onerror = (ev: any) => this.noteError(`ошибка WebSocket: ${ev?.message ?? 'хаб недоступен'}`);
   }
 
   /** After (re)connecting, pick up agents left queued while no runner was online. */
   private async resume() {
-    const projects: Project[] = await this.api('GET', '/api/projects');
+    const projects: Project[] = await this.api('GET', '/api/runner/projects');
     for (const p of projects) {
       this.projects.set(p.id, p);
       if (p.status !== 'running') continue;
-      const state = await this.api('GET', `/api/projects/${p.id}`);
+      const state = await this.api('GET', `/api/runner/projects/${p.id}`);
       for (const a of state.agents) {
         if (a.state === 'queued' || a.state === 'running') this.enqueue(p.id, a.name, 'resumed after runner reconnect');
       }
@@ -207,6 +332,9 @@ export class Runner {
         this.secretCache = null;
         void this.tools.refreshLimits().catch(() => {});
         void this.tools.checkAvailability().catch(() => {});
+        break;
+      case 'artifact.stream':
+        void this.streamArtifact(e.request);
         break;
       case 'tool.dispatch':
         void this.tools.dispatch(e.executionId).catch((err) => this.log(`tool ${e.executionId}: ${err.message}`));
@@ -252,7 +380,7 @@ export class Runner {
   // ----------------------------------------------------------- workspaces
 
   private async project(projectId: string): Promise<Project> {
-    const p = (await this.api('GET', `/api/projects/${projectId}`)).project as Project;
+    const p = (await this.api('GET', `/api/runner/projects/${projectId}`)).project as Project;
     this.projects.set(projectId, p);
     return p;
   }
@@ -288,13 +416,13 @@ export class Runner {
           const { base, note } = await cloneRepo(p.repoUrl, path, p.baseBranch, git);
           const patch: Partial<Project> = { repoPath: path };
           if (base !== p.baseBranch) patch.baseBranch = base;
-          await this.api('PATCH', `/api/projects/${p.id}`, patch);
+          await this.api('PATCH', `/api/runner/projects/${p.id}`, patch);
           Object.assign(p, patch);
           const head = (await gitCmd(path, ['log', '--oneline', '-1'])).out;
           await this.systemMessage(p.id, `Репозиторий склонирован в ${path}\nВетка: ${p.baseBranch}, последний коммит: ${head}${note ? `\nВнимание: ${note}` : ''}`, HUMAN);
         } else {
           await initRepo(path, p.baseBranch);
-          await this.api('PATCH', `/api/projects/${p.id}`, { repoPath: path });
+          await this.api('PATCH', `/api/runner/projects/${p.id}`, { repoPath: path });
           p.repoPath = path;
           this.log(`created repo ${path}`);
         }
@@ -353,12 +481,12 @@ export class Runner {
   private workdirFor(p: Project): Promise<string> {
     return this.withRepoLock(p.id, async () => {
       Object.assign(p, await this.project(p.id));
-      const others = ((await this.api('GET', '/api/projects')) as Project[]).filter((x) => x.id !== p.id && x.repoPath).map((x) => x.repoPath);
+      const others = ((await this.api('GET', '/api/runner/projects')) as Project[]).filter((x) => x.id !== p.id && x.repoPath).map((x) => x.repoPath);
       const check = { workspace: this.opts.workspace, otherProjectDirs: others };
       if (!p.repoPath) {
         const slug = slugify(p.name);
         const dir = ensureWorkdir(join(this.opts.workspace, 'projects', `${slug}-${p.id}`), check);
-        await this.api('PATCH', `/api/projects/${p.id}`, { repoPath: dir });
+        await this.api('PATCH', `/api/runner/projects/${p.id}`, { repoPath: dir });
         p.repoPath = dir;
         this.log(`created workdir ${dir}`);
         return dir;
@@ -557,6 +685,8 @@ export class Runner {
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });
+      this.children.add(child);
+      child.on('close', () => this.children.delete(child));
       const timeout = setTimeout(() => {
         void logChunk('⏱ turn timed out, killing');
         child.kill();
@@ -659,7 +789,7 @@ export class Runner {
   private async merge(projectId: string, taskId: string, branch: string) {
     const p = await this.project(projectId);
     if (p.kind === 'production') return; // production tasks are accepted by the hub without git
-    const state = await this.api('GET', `/api/projects/${projectId}`);
+    const state = await this.api('GET', `/api/runner/projects/${projectId}`);
     const task = state.tasks.find((t: any) => t.id === taskId);
     const g = (await this.settings()).git;
     setAuthor(g.authorName, g.authorEmail);

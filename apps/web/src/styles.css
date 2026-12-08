@@ -414,3 +414,17 @@ button.fit { justify-self: start; }
 .limits { display: grid; gap: 6px; padding: 8px 12px; margin-bottom: 8px; }
 .row.checks { display: flex; flex-wrap: wrap; gap: 12px; }
 textarea.mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+
+/* workstation & sessions */
+.workstation, .sessions { display: grid; gap: 8px; }
+.ws-head { display: flex; justify-content: space-between; align-items: center; }
+.ws-state { font-size: 12px; font-weight: 600; color: var(--danger); }
+.ws-state.on { color: var(--ok); }
+.ws-grid { display: grid; grid-template-columns: max-content 1fr; gap: 4px 12px; align-items: center; }
+.ws-gpu { display: block; }
+.meter { display: inline-block; width: 80px; height: 6px; border-radius: 99px; background: var(--system); overflow: hidden; vertical-align: middle; margin-right: 4px; }
+.meter span { display: block; height: 100%; background: var(--ok); }
+.meter span.warm { background: #d97706; }
+.meter span.hot { background: var(--danger); }
+.session-row { display: flex; gap: 8px; justify-content: space-between; align-items: center; flex-wrap: wrap; border-top: 1px solid var(--border); padding-top: 6px; }
+.runner-only { background: var(--warn-bg); color: var(--warn-text); }

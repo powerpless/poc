@@ -690,6 +690,34 @@ export interface RunnerStatus {
   platform: string;
   lastSeen: string;
   providers: Partial<Record<Provider, ProviderStatus>>;
+  /** Last heartbeat from the runner (every ~15 s). */
+  heartbeatAt?: string;
+  metrics?: RunnerMetrics;
+}
+
+export interface RunnerMetrics {
+  version: string;
+  uptimeSec: number;
+  /** interactive = a logged-on user session (CLI logins available); service = no user profile / session. */
+  session: 'interactive' | 'service' | 'unknown';
+  cpu: { model: string; cores: number; usagePct: number | null; load1: number | null };
+  memory: { totalMb: number; freeMb: number };
+  gpus: { name: string; utilPct: number | null; memUsedMb: number | null; memTotalMb: number | null }[];
+  disk: { path: string; freeMb: number; totalMb: number } | null;
+  agents: { active: string[]; queued: number };
+  tools: { running: number; queued: number; gpuRunning: number };
+  connection: { connectedAt: string | null; reconnects: number; lastError: string; lastErrorAt: string | null };
+}
+
+export interface ArtifactStreamRequest {
+  requestId: string;
+  projectId: string;
+  /** Snapshot path relative to the project directory (.agent-hub/versions/…). */
+  snapshotPath: string;
+  size: number;
+  sha256: string;
+  start: number;
+  end: number;
 }
 
 /** login = browser flow on the runner machine; login_device = device code (for remote/headless runners). */
@@ -727,6 +755,8 @@ export type HubEvent =
   | { type: 'agent.wake'; projectId: string; agent: string; reason: string }
   /** Runner instruction: merge the executor branch into base. */
   | { type: 'task.merge'; projectId: string; taskId: string; branch: string }
+  /** Runner instruction: stream a byte range of an artifact version kept only on the runner. */
+  | { type: 'artifact.stream'; projectId: string; request: ArtifactStreamRequest }
   /** Runner instruction: a production tool execution was queued. */
   | { type: 'tool.dispatch'; projectId: string; executionId: string }
   /** Runner instruction: stop a running execution (and its child processes). */

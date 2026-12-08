@@ -303,9 +303,10 @@ try {
   assert((await get(l1.replace(notes.id, bigArt.id))).status === 401, 'a signature for one artifact does not open another');
   assert((await call('GET', `/api/artifacts/${notes.id}/versions/1/link`, undefined, P.arch)).status === 401, 'signed links are issued to the admin only');
   assert((await call('GET', `/api/artifacts/${notes.id}/versions/1/link`, undefined, '')).status === 401, 'no anonymous links');
-  assert((await get(`/artifacts/..%2F..%2Fhub.db/versions/1/file?token=${ADMIN}`)).status === 404, 'path traversal in the id → 404');
-  assert((await get(`/artifacts/art_nope/versions/1/file?token=${ADMIN}`)).status === 404, 'unknown artifact → 404');
-  assert((await get(`${fileBase}?token=${ADMIN}`)).status === 200, 'admin token still works (downloads)');
+  const adminH = { authorization: `Bearer ${ADMIN}` };
+  assert((await get(`/artifacts/..%2F..%2Fhub.db/versions/1/file`, adminH)).status === 404, 'path traversal in the id → 404');
+  assert((await get(`/artifacts/art_nope/versions/1/file`, adminH)).status === 404, 'unknown artifact → 404');
+  assert((await get(fileBase, adminH)).status === 200 && (await get(`${fileBase}?token=${ADMIN}`)).status === 401, 'admin: Authorization header works; a token in the URL is refused');
 
   // ================================================================ workflow gate (for the UI part)
   const T = await api('POST', '/api/workflow-templates', { name: 'Viewer gate', stages: [{ key: 'plan', name: 'План', outputs: ['DOCUMENT: docs/plan.md'], requiresApproval: true }] });

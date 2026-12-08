@@ -31,6 +31,9 @@
       <label>Токен администратора
         <input name="token" type="password" required />
       </label>
+      <label>Токен runner’а <span class="muted">(HUB_RUNNER_TOKEN хаба; пусто — токен администратора)</span>
+        <input name="runnerToken" type="password" />
+      </label>
       <label class="check"><input name="runnerEnabled" type="checkbox" /> Запускать агентов на этом компьютере (runner)</label>
       <div class="muted">Runner использует установленные и залогиненные здесь <code>codex</code> и <code>claude</code>.</div>
       <label>Папка для новых проектов и worktree
@@ -42,13 +45,13 @@
     <script>
       const f = document.getElementById('f');
       window.agentHub.getConfig().then((c) => {
-        f.hubUrl.value = c.hubUrl; f.token.value = c.token; f.workspace.value = c.workspace; f.runnerEnabled.checked = c.runnerEnabled;
+        f.hubUrl.value = c.hubUrl; f.token.value = c.token; f.runnerToken.value = c.runnerToken || ''; f.workspace.value = c.workspace; f.runnerEnabled.checked = c.runnerEnabled;
       });
       f.onsubmit = async (e) => {
         e.preventDefault();
         document.getElementById('err').textContent = '';
         const r = await window.agentHub.saveConfig({
-          hubUrl: f.hubUrl.value.trim(), token: f.token.value.trim(), workspace: f.workspace.value.trim(), runnerEnabled: f.runnerEnabled.checked,
+          hubUrl: f.hubUrl.value.trim(), token: f.token.value.trim(), runnerToken: f.runnerToken.value.trim(), workspace: f.workspace.value.trim(), runnerEnabled: f.runnerEnabled.checked,
         });
         if (!r.ok) document.getElementById('err').textContent = r.error;
       };

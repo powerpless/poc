@@ -441,7 +441,7 @@ export class ToolRunner {
 
   // ---------------------------------------------------------- availability
   async checkAvailability() {
-    const tools = await this.host.api<ProductionTool[]>('GET', '/api/production-tools');
+    const tools = await this.host.api<ProductionTool[]>('GET', '/api/runner/production-tools');
     const settings = await this.host.settings();
     const report = tools.map((t) => {
       if (t.adapter === 'elevenlabs_tts') {
@@ -456,6 +456,12 @@ export class ToolRunner {
       return { id: t.id, status: 'available', detail: cmd };
     });
     await this.host.api('POST', '/api/runner/tools/status', report);
+  }
+
+  /** For the runner heartbeat. */
+  stats() {
+    const all = [...this.running.values()];
+    return { running: all.length, queued: this.queue.length, gpuRunning: all.filter((r) => r.cls.gpu).length };
   }
 
   isTerminal(s: ToolExecutionStatus) {

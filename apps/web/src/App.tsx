@@ -17,7 +17,7 @@ import {
   type Task,
   type TaskStatus,
 } from '@agent-hub/shared';
-import { Api, loadAuth, saveAuth, type Auth } from './api.ts';
+import { Api, currentSession, login, logout, type Session } from './api.ts';
 import { SettingsView, type SettingsData } from './Settings.tsx';
 import { AgentSettings } from './AgentSettings.tsx';
 import { ArtifactsPanel, TYPE_LABEL } from './Artifacts.tsx';
@@ -46,23 +46,29 @@ const STATUS_LABEL: Record<TaskStatus, string> = {
 };
 
 export function App() {
-  const [auth, setAuth] = useState<Auth | null>(loadAuth);
-  if (!auth) return <Login onLogin={(a) => (saveAuth(a), setAuth(a))} />;
-  return <Shell auth={auth} onLogout={() => (saveAuth(null), setAuth(null))} />;
+  const [session, setSession] = useState<Session | null>(null);
+  useEffect(() => {
+    currentSession()
+      .then(setSession)
+      .catch(() => setSession({ authenticated: false }));
+  }, []);
+  if (!session) return <div className="login muted">Загрузка…</div>;
+  if (!session.authenticated) return <Login session={session} onLogin={() => currentSession().then(setSession)} />;
+  return <Shell session={session} onLogout={() => void logout().then(() => setSession({ authenticated: false }))} onExpired={() => setSession({ authenticated: false, error: 'Сессия истекла — войдите снова' })} />;
 }
 
 // ------------------------------------------------------------------- login
 
-function Login({ onLogin }: { onLogin: (a: Auth) => void }) {
-  const [hubUrl, setHubUrl] = useState('');
+function Login({ session, onLogin }: { session: Session; onLogin: () => void }) {
   const [token, setToken] = useState('');
-  const [err, setErr] = useState('');
+  const [err, setErr] = useState(session.error ?? '');
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setErr('');
     try {
-      await new Api({ hubUrl, token }).get('/api/projects');
-      onLogin({ hubUrl, token });
+      await login(token);
+      setToken('');
+      onLogin();
     } catch (x) {
       setErr((x as Error).message);
     }
@@ -72,13 +78,11 @@ function Login({ onLogin }: { onLogin: (a: Auth) => void }) {
       <form className="card" onSubmit={submit}>
         <h1>Agent Hub</h1>
         <label>
-          Адрес хаба <span className="muted">(пусто = этот сайт)</span>
-          <input value={hubUrl} onChange={(e) => setHubUrl(e.target.value)} placeholder="https://hub.example.com" />
-        </label>
-        <label>
           Токен администратора
-          <input type="password" value={token} onChange={(e) => setToken(e.target.value)} autoFocus />
+          <input type="password" value={token} onChange={(e) => setToken(e.target.value)} autoFocus autoComplete="current-password" />
         </label>
+        <div className="muted small">Токен отправляется один раз: вход сохраняется в защищённой сессии (HttpOnly cookie), сам токен в браузере не хранится.</div>
+        {session.cfAccess && <div className="muted small">Включён Cloudflare Access: при входе через Access сессия создаётся автоматически.</div>}
         {err && <div className="error">{err}</div>}
         <button className="primary">Войти</button>
       </form>
@@ -88,8 +92,12 @@ function Login({ onLogin }: { onLogin: (a: Auth) => void }) {
 
 // ------------------------------------------------------------------- shell
 
-function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
-  const api = useMemo(() => new Api(auth), [auth]);
+function Shell({ session, onLogout, onExpired }: { session: Session; onLogout: () => void; onExpired: () => void }) {
+  const api = useMemo(() => {
+    const a = new Api();
+    a.onUnauthorized = onExpired;
+    return a;
+  }, []);
   const [projects, setProjects] = useState<Project[]>([]);
   const [selected, setSelected] = useState<string | null>(() => (location.hash && !['#settings', '#profiles', '#workflows'].includes(location.hash) && !location.hash.startsWith('#tools') ? location.hash.slice(1) : null));
   const [state, setState] = useState<ProjectState | null>(null);
@@ -234,7 +242,7 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
           ⚙ Настройки
           {settingsData && !settingsData.runner.online && <span className="warn-dot" title="Runner не подключён" />}
         </button>
-        <button className="ghost" onClick={onLogout}>
+        <button className="ghost" onClick={onLogout} title={session.user ? `Вы вошли как ${session.user}` : undefined}>
           Выйти
         </button>
       </aside>

@@ -1,5 +1,8 @@
 # Automatic HTTPS (Let's Encrypt) for your domain. Point the domain's A record at the VPS first.
+# Caddy proxies WebSocket upgrades and Range requests as is; flush_interval -1 streams media without buffering.
 {$DOMAIN} {
 	encode zstd gzip
-	reverse_proxy hub:8787
+	reverse_proxy hub:8787 {
+		flush_interval -1
+	}
 }

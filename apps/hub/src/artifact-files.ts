@@ -15,7 +15,11 @@ export interface ArtifactFileOptions {
   artifactDir: string;
   adminToken: string;
   /** Is the request authenticated as the admin (header or ?token=)? */
-  isAdmin: (req: FastifyRequest) => boolean;
+  isAdmin: (req: FastifyRequest) => boolean | Promise<boolean>;
+  /** Extra gate before anything else (Cloudflare Access enforcement); returns an error or null. */
+  gate?: (req: FastifyRequest) => Promise<string | null>;
+  /** Serve a version kept only on the runner (headers already set on `reply`). */
+  streamFromRunner?: (req: FastifyRequest, reply: FastifyReply, v: ArtifactVersion, range: { start: number; end: number }, partial: boolean) => Promise<unknown>;
 }
 
 /** Content-Security-Policy per type. HTML/SVG and everything else run in an opaque sandbox origin. */
@@ -87,7 +91,9 @@ export function registerArtifactFileRoutes(app: FastifyInstance | null, api: Fas
     return {
       url: `/artifacts/${encodeURIComponent(p.id)}/versions/${p.version}/file?exp=${exp}&sig=${sign(p.id, p.version, exp)}`,
       expiresAt: new Date(exp).toISOString(),
-      available: v.storedOnHub,
+      available: true,
+      /** Kept only on the runner: streamed on demand (runner must be online). */
+      runnerOnly: !v.storedOnHub,
     };
   });
 
@@ -95,18 +101,20 @@ export function registerArtifactFileRoutes(app: FastifyInstance | null, api: Fas
     const p = z.object({ id: z.string().regex(/^[\w-]{1,80}$/), version: z.coerce.number().int().min(1) }).safeParse(req.params);
     if (!p.success) return reply.code(404).send({ error: 'not found' });
     const q = req.query as Record<string, string | undefined>;
-    if (!o.isAdmin(req) && !validSig(p.data.id, p.data.version, q.exp, q.sig)) return reply.code(401).send({ error: 'unauthorized' });
+    const gate = o.gate ? await o.gate(req) : null;
+    if (gate) return reply.code(401).send({ error: gate });
+    if (!validSig(p.data.id, p.data.version, q.exp, q.sig) && !(await o.isAdmin(req))) return reply.code(401).send({ error: 'unauthorized' });
     let v: ArtifactVersion;
     try {
       v = o.store.artifacts.getVersion(p.data.id, p.data.version);
     } catch {
       return reply.code(404).send({ error: 'not found' });
     }
-    if (!v.storedOnHub) return reply.code(404).send({ error: 'эта версия хранится только на runner’е (больше лимита хаба)' });
     // Content-addressed blob path: built from the DB (sha256 + project id), never from request input.
     if (!/^[a-f0-9]{64}$/.test(v.sha256)) return reply.code(404).send({ error: 'not found' });
     const file = join(o.artifactDir, v.projectId, v.sha256);
-    if (!existsSync(file)) return reply.code(404).send({ error: 'file missing on the hub' });
+    const onHub = v.storedOnHub && existsSync(file);
+    if (!onHub && !o.streamFromRunner) return reply.code(404).send({ error: v.storedOnHub ? 'file missing on the hub' : 'эта версия хранится только на runner’е' });
 
     const name = v.path.split('/').pop() || `${p.data.id}-v${p.data.version}`;
     const ascii = name.replace(/[^\w.-]/g, '_');
@@ -122,6 +130,21 @@ export function registerArtifactFileRoutes(app: FastifyInstance | null, api: Fas
 
     const range = parseRange(req.headers.range, v.size);
     if (range === 'invalid') return reply.code(416).header('content-range', `bytes */${v.size}`).send();
+    if (!onHub) {
+      // Larger than the hub limit: stream the requested range from the runner over its authorized channel.
+      if (req.method === 'HEAD') {
+        // Headers only (Fastify would otherwise report the empty body's length).
+        reply.hijack();
+        const h: Record<string, string | number> = {};
+        for (const [k, val] of Object.entries(reply.getHeaders())) if (val !== undefined) h[k] = val as string;
+        h['content-length'] = range ? range.end - range.start + 1 : v.size;
+        if (range) h['content-range'] = `bytes ${range.start}-${range.end}/${v.size}`;
+        reply.raw.writeHead(range ? 206 : 200, h);
+        reply.raw.end();
+        return;
+      }
+      return o.streamFromRunner!(req, reply, v, range ?? { start: 0, end: v.size - 1 }, !!range);
+    }
     if (range) {
       return reply
         .code(206)

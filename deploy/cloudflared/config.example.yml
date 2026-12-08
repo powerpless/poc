@@ -1,0 +1,23 @@
+# Cloudflare Tunnel (named tunnel) for Agent Hub on this workstation.
+# Copy to %USERPROFILE%\.cloudflared\config.yml (or set CLOUDFLARED_CONFIG) and replace the placeholders.
+# See REMOTE_ACCESS.md, section "Cloudflare Tunnel".
+tunnel: <TUNNEL-UUID>
+credentials-file: C:\Users\<you>\.cloudflared\<TUNNEL-UUID>.json
+
+ingress:
+  # Defense in depth: internal surfaces never leave the machine (the hub refuses them through a tunnel anyway).
+  - hostname: hub.example.com
+    path: ^/mcp
+    service: http_status:404
+  - hostname: hub.example.com
+    path: ^/api/runner/
+    service: http_status:404
+  # Everything else → the hub on loopback. WebSocket, Range requests and streaming work as is.
+  - hostname: hub.example.com
+    service: http://127.0.0.1:8787
+    originRequest:
+      # Long-lived WebSocket / slow media streams.
+      keepAliveTimeout: 90s
+      tcpKeepAlive: 30s
+      noHappyEyeballs: true
+  - service: http_status:404

@@ -125,7 +125,7 @@ export function ArtifactViewer({
       }
       actions={
         <>
-          {v.storedOnHub && <DownloadButton api={api} v={v} />}
+          <DownloadButton api={api} v={v} />
           <button className="small" onClick={() => (document.fullscreenElement ? document.exitFullscreen() : boxRef.current?.requestFullscreen())} title="Полноэкранный режим">
             ⛶
           </button>
@@ -136,10 +136,13 @@ export function ArtifactViewer({
         <div className="viewer-main" ref={boxRef}>
           {compare != null && isTextKind(kind) ? (
             <DiffView api={api} art={art} a={versions.find((x) => x.version === compare)!} b={v} />
-          ) : !v.storedOnHub ? (
-            <div className="viewer-msg">Эта версия больше лимита хаба и хранится только на runner’е — просмотр недоступен.</div>
           ) : (
-            <Preview key={`${art.id}@${v.version}`} api={api} v={v} kind={kind} />
+            <>
+              {!v.storedOnHub && (
+                <RunnerOnlyNote api={api} projectId={projectId} v={v} latest={v.version === art.latestVersion} kind={kind} act={act} />
+              )}
+              <Preview key={`${art.id}@${v.version}`} api={api} v={v} kind={kind} />
+            </>
           )}
         </div>
         <aside className="viewer-side">
@@ -249,6 +252,36 @@ export function ArtifactViewer({
         </aside>
       </div>
     </Modal>
+  );
+}
+
+/**
+ * Versions bigger than the hub limit stay on the runner: they are streamed from it on demand (Range
+ * requests through the runner's authorized channel). For quick review a small preview can be generated
+ * by the FFmpeg preview tool — the original stays downloadable.
+ */
+function RunnerOnlyNote({ api, projectId, v, latest, kind, act }: { api: Api; projectId: string; v: ArtifactVersion; latest: boolean; kind: ViewKind; act: (fn: () => Promise<unknown>) => void }) {
+  const [msg, setMsg] = useState('');
+  const out = `previews/${v.path.replace(/\.[^./]+$/, '').split('/').pop()}-v${v.version}-360p.mp4`;
+  return (
+    <div className="viewer-toolbar small runner-only">
+      <span>Файл больше лимита хаба: он хранится на runner’е и передаётся потоком по запросу (нужен подключённый runner).</span>
+      {kind === 'video' && latest && (
+        <button
+          className="small"
+          onClick={() =>
+            act(() =>
+              api
+                .post(`/api/projects/${projectId}/tool-executions`, { toolId: 'ffmpeg_preview', params: { input: v.path, output: out, height: 360 } })
+                .then(() => setMsg(`Превью ставится в очередь: ${out} (раздел «Инструменты»)`)),
+            )
+          }
+        >
+          Сделать уменьшенное превью
+        </button>
+      )}
+      {msg && <span className="ok-text">{msg}</span>}
+    </div>
   );
 }
 
