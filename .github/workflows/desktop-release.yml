@@ -1,0 +1,62 @@
+# Builds the Agent Hub desktop app (Windows installer) and publishes it on the GitHub Releases page.
+#   - push a tag "v*" (e.g. v0.1.0)  → build + GitHub Release with Agent-Hub-Setup-<version>-x64.exe
+#   - "Run workflow" (manual)         → build only; the installer is attached to the run as an artifact
+name: Desktop release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Version from the tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: npm pkg set version="${GITHUB_REF_NAME#v}" --workspace @agent-hub/desktop
+
+      - name: Build installer
+        run: npm run dist --workspace @agent-hub/desktop
+
+      - name: Upload installer (workflow artifact)
+        uses: actions/upload-artifact@v4
+        with:
+          name: agent-hub-desktop-windows
+          path: apps/desktop/release/*.exe
+          if-no-files-found: error
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Agent Hub ${{ github.ref_name }}
+          files: |
+            apps/desktop/release/*.exe
+          body: |
+            ## Agent Hub — десктоп-приложение для Windows
+
+            Скачайте **Agent-Hub-Setup-*-x64.exe** ниже и установите (установщик без подписи — Windows SmartScreen может предупредить: «Подробнее → Выполнить в любом случае»).
+
+            Приложение показывает интерфейс вашего хаба и запускает встроенный runner, который управляет установленными на этом компьютере `codex` и `claude`.
+            При первом запуске укажите:
+            - адрес хаба (например `http://localhost:8787` или ваш домен);
+            - токен администратора;
+            - токен runner'а (хаб → «Настройки → Токены runner’а → Выпустить», не токен администратора);
+            - папку для проектов.
+
+            Сам хаб (сервер) запускается из репозитория: см. README и REMOTE_ACCESS.md.
