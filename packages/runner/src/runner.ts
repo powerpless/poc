@@ -29,6 +29,7 @@ import {
 import { buildEnv, checkStatus, login, logout, testConnection, type Streamed } from './providers.ts';
 import { buildInvocation } from './agents.ts';
 import { ToolRunner, findCommand, killTree } from './tools.ts';
+import { resolveCli } from './cli-resolve.ts';
 import { cpus, freemem, loadavg, totalmem } from 'node:os';
 import { statfs, stat, realpath } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
@@ -820,9 +821,10 @@ export class Runner {
     return new Promise((resolveExit) => {
       let timedOut = false;
       let rawTail = '';
-      const child = spawn(inv.command, inv.args, {
+      const cli = resolveCli(inv.command);
+      const child = spawn(cli.command, [...cli.prefix, ...inv.args], {
         cwd,
-        env: buildEnv(inv, this.gitIdentity),
+        env: { ...buildEnv(inv, this.gitIdentity), ...cli.env },
         stdio: ['pipe', 'pipe', 'pipe'],
         windowsHide: true,
       });

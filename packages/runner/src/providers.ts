@@ -1,3 +1,4 @@
+import { resolveCli } from './cli-resolve.ts';
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
@@ -74,7 +75,8 @@ export function buildEnv(conn: Pick<Connection, 'env' | 'unset'>, extra: Record<
 
 function run(cmd: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs = 20_000): Promise<{ code: number; out: string }> {
   return new Promise((resolve) => {
-    execFile(cmd, args, { env, timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
+    const r = resolveCli(cmd);
+    execFile(r.command, [...r.prefix, ...args], { env: { ...env, ...r.env }, timeout: timeoutMs, windowsHide: true, maxBuffer: 4 * 1024 * 1024 }, (err, stdout, stderr) => {
       const code = err ? ((err as any).code === 'ENOENT' ? -1 : typeof (err as any).code === 'number' ? (err as any).code : 1) : 0;
       resolve({ code, out: `${stdout}${stderr}`.trim() });
     });
@@ -167,7 +169,8 @@ export interface Streamed {
 }
 
 function stream(cmd: string, args: string[], env: NodeJS.ProcessEnv, onOutput: (chunk: string) => void, opts: { stdin?: string; timeoutMs: number; cwd?: string }): Streamed {
-  const child = spawn(cmd, args, { env, windowsHide: true, cwd: opts.cwd, stdio: ['pipe', 'pipe', 'pipe'] });
+  const r = resolveCli(cmd);
+  const child = spawn(r.command, [...r.prefix, ...args], { env: { ...env, ...r.env }, windowsHide: true, cwd: opts.cwd, stdio: ['pipe', 'pipe', 'pipe'] });
   const timer = setTimeout(() => child.kill(), opts.timeoutMs);
   const clean = (d: Buffer) => d.toString().replace(/\x1b\[[0-9;?]*[A-Za-z]/g, '');
   child.stdout.on('data', (d) => onOutput(clean(d)));
