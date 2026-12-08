@@ -200,7 +200,8 @@ function startRunner(c: Config, hubUrl: string) {
       const line = `${new Date().toLocaleTimeString()} ${m}`;
       runnerLog.push(line);
       if (runnerLog.length > 500) runnerLog.shift();
-      win?.webContents.send('runner-log', line);
+      // The window may already be gone (the runner logs "disconnected" while the app is closing).
+      if (win && !win.isDestroyed() && !win.webContents.isDestroyed()) win.webContents.send('runner-log', line);
     },
   });
   void runner.start();
@@ -249,6 +250,9 @@ function createWindow() {
     height: 900,
     title: 'Agent Hub',
     webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true, plugins: true /* built-in PDF viewer for artifacts */ },
+  });
+  win.on('closed', () => {
+    win = null;
   });
   // External links open in the browser, not inside the app.
   win.webContents.setWindowOpenHandler(({ url }) => {
@@ -350,6 +354,7 @@ app.on('before-quit', (e) => {
   e.preventDefault();
   quitting = true;
   runner?.stop();
+  runner = null;
   void localHub.stop().finally(() => app.exit(0));
 });
 app.on('window-all-closed', () => app.quit());
