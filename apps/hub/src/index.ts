@@ -684,7 +684,7 @@ app.register(async (api) => {
       .object({
         status: z.enum(['ok', 'error']),
         requeue: z.boolean().default(false),
-        failure: z.object({ kind: z.enum(['cli_limit', 'cli_auth', 'network', 'disk', 'timeout', 'crash']), detail: z.string().max(1000).default(''), retryAfterSec: z.number().int().min(0).max(30 * 86400).optional() }).nullish(),
+        failure: z.object({ kind: z.enum(['cli_limit', 'cli_auth', 'model', 'network', 'disk', 'timeout', 'crash']), detail: z.string().max(1000).default(''), retryAfterSec: z.number().int().min(0).max(30 * 86400).optional() }).nullish(),
       })
       .parse(req.body);
     store.finishRun((req.params as any).id, b.status, b.requeue, b.failure ?? null);

@@ -2,7 +2,8 @@
 // what to do (retry with backoff, pause until the limit resets, pause until the user logs in again, …).
 
 /** Why an agent turn failed. */
-export type FailureKind = 'cli_limit' | 'cli_auth' | 'network' | 'disk' | 'timeout' | 'crash';
+/** model: the chosen / default model is not included in the plan (e.g. needs paid usage credits). */
+export type FailureKind = 'cli_limit' | 'cli_auth' | 'model' | 'network' | 'disk' | 'timeout' | 'crash';
 
 export interface TurnFailure {
   kind: FailureKind;
@@ -41,9 +42,12 @@ export function errorText(output: string): string {
       out.push(line);
       continue;
     }
+    const creditsRequired = e.api_error === 'model_requires_usage_credits' || e.api_error_code === 'credits_required' || e.rate_limit_info?.errorCode === 'credits_required';
     if (e.type === 'result' && e.is_error) {
       const msg = [typeof e.result === 'string' ? e.result : '', ...(Array.isArray(e.errors) ? e.errors.map(String) : [])].filter(Boolean).join(' ');
-      out.push(msg || `Claude Code: ${e.subtype ?? 'error'}`);
+      out.push(`${creditsRequired ? 'MODEL_UNAVAILABLE: ' : ''}${msg || `Claude Code: ${e.subtype ?? 'error'}`}`);
+    } else if (e.type === 'rate_limit_event' && e.rate_limit_info?.status === 'rejected' && creditsRequired) {
+      out.push('MODEL_UNAVAILABLE: the model requires usage credits');
     } else if (e.type === 'rate_limit_event' && e.rate_limit_info?.status === 'rejected') {
       const at = Number(e.rate_limit_info.resetsAt);
       out.push(`usage limit reached${at ? `|${Math.floor(at > 1e12 ? at / 1000 : at)}` : ''} (${e.rate_limit_info.rateLimitType ?? 'limit'})`);
@@ -69,6 +73,9 @@ export function classifyFailure(output: string, opts: { timedOut?: boolean; exit
   if (DISK.test(text)) return { kind: 'disk', detail: line(DISK) };
   if (opts.timedOut) return { kind: 'timeout', detail: 'turn timed out' };
   if (AUTH.test(text)) return { kind: 'cli_auth', detail: line(AUTH) };
+  // Not a limit that resets: the model is not part of the plan — waiting would not help.
+  const MODEL = /MODEL_UNAVAILABLE|requires usage credits|model_requires_usage_credits|not available (on|in) your (plan|subscription)|do(es)? not have access to (the )?model|model_not_found|unsupported model/i;
+  if (MODEL.test(text)) return { kind: 'model', detail: line(MODEL).replace(/^MODEL_UNAVAILABLE:\s*/, '') };
   if (LIMIT.test(text)) {
     let retryAfterSec: number | undefined;
     const epoch = /usage limit reached\|(\d{10})/i.exec(text);

@@ -3,6 +3,7 @@ import { ELEVENLABS_FORMATS } from '@agent-hub/shared';
 import type { AuthMode, ElevenLabsSettings, GitSettings, Provider, ProviderAction, ProviderSettings, ProviderStatus, RunnerStatus, Settings } from '@agent-hub/shared';
 import { SessionsCard, WorkstationCard } from './Workstation.tsx';
 import { ReliabilitySettings } from './Diagnostics.tsx';
+import { ModelSelect } from './ModelSelect.tsx';
 import type { Api } from './api.ts';
 
 export interface SettingsData {
@@ -241,7 +242,12 @@ function ProviderCard({
       <div className="row">
         <label>
           Модель по умолчанию
-          <input value={form.model} onChange={(e) => setForm({ ...form, model: e.target.value })} placeholder="пусто = по умолчанию CLI" />
+          <ModelSelect value={form.model ?? ''} models={status?.models ?? []} onChange={(model) => setForm({ ...form, model })} />
+          <span className="muted small">
+            {status?.models?.length
+              ? 'Для всех агентов этого провайдера (у агента можно задать свою). Если модель недоступна в вашем тарифе (например, требует платных кредитов) — выберите другую.'
+              : 'Список моделей появится, когда runner проверит CLI («Обновить статус»).'}
+          </span>
         </label>
         <label>
           Глубина рассуждений

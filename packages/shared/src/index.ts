@@ -80,7 +80,7 @@ export interface Agent {
   retryAt: string | null;
 }
 
-export type AgentPauseKind = 'cli_limit' | 'cli_auth' | 'tech_errors' | 'run_limit' | 'disk';
+export type AgentPauseKind = 'cli_limit' | 'cli_auth' | 'model' | 'tech_errors' | 'run_limit' | 'disk';
 
 
 

@@ -120,6 +120,15 @@ export class Reliability {
       );
       return 'paused';
     }
+    if (f.kind === 'model') {
+      this.pauseAgent(
+        projectId,
+        name,
+        'model',
+        `модель недоступна в вашем тарифе ${cli}${f.detail ? ` («${f.detail}»)` : ''}. Выберите другую модель («⚙ настроить» агента → «Модель», или «Настройки» → ${cli} → «Модель по умолчанию») и нажмите «Продолжить».`,
+      );
+      return 'paused';
+    }
     if (f.kind === 'cli_auth') {
       this.pauseAgent(projectId, name, 'cli_auth', `авторизация ${cli} недействительна${f.detail ? ` («${f.detail}»)` : ''}. Войдите заново (Настройки → ${cli}) и нажмите «Продолжить».`);
       return 'paused';
@@ -215,4 +224,4 @@ export class Reliability {
   }
 }
 
-const KIND_LABEL: Record<string, string> = { network: 'сеть недоступна', crash: 'аварийное завершение CLI', timeout: 'превышено время хода', cli_limit: 'лимит CLI', cli_auth: 'авторизация CLI', disk: 'нет места' };
+const KIND_LABEL: Record<string, string> = { network: 'сеть недоступна', crash: 'аварийное завершение CLI', timeout: 'превышено время хода', cli_limit: 'лимит CLI', cli_auth: 'авторизация CLI', model: 'модель недоступна', disk: 'нет места' };
