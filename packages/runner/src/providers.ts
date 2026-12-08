@@ -83,6 +83,36 @@ function run(cmd: string, args: string[], env: NodeJS.ProcessEnv, timeoutMs = 20
   });
 }
 
+/**
+ * Native Windows: Codex enforces read-only / workspace-write with its own Windows sandbox, which is set up once
+ * per machine by the CLI (`[windows] sandbox = "elevated" | "unelevated"` in config.toml). Without it every
+ * command of a sandboxed agent is rejected ("blocked by policy" / "approval request failed").
+ */
+export function codexWindowsSandboxWarning(toml: string | null, platform: string = process.platform): string | undefined {
+  if (platform !== 'win32') return undefined;
+  let mode = toml?.match(/^\s*windows\.sandbox\s*=\s*"([^"]+)"/m)?.[1];
+  let inWindows = false;
+  for (const line of (toml ?? '').split(/\r?\n/)) {
+    const header = line.match(/^\s*\[([^\]]+)\]\s*$/);
+    if (header) {
+      inWindows = header[1].trim() === 'windows';
+      continue;
+    }
+    const m = inWindows && line.match(/^\s*sandbox\s*=\s*"([^"]+)"/);
+    if (m) mode = m[1];
+  }
+  if (mode && mode !== 'none' && mode !== 'disabled') return undefined;
+  return 'Windows-песочница Codex не настроена — команды агентов Codex будут отклоняться («blocked by policy» / «approval request failed»). Запустите на этом компьютере `codex` в терминале и согласитесь на настройку песочницы (нужно подтверждение администратора) — в %USERPROFILE%\\.codex\\config.toml появится [windows] sandbox = "elevated". Затем нажмите «Обновить статус».';
+}
+
+function codexConfigToml(): string | null {
+  try {
+    return readFileSync(join(process.env.CODEX_HOME || join(homedir(), '.codex'), 'config.toml'), 'utf8');
+  } catch {
+    return null;
+  }
+}
+
 function codexConfiguredProvider(): string | null {
   const home = process.env.CODEX_HOME || join(homedir(), '.codex');
   try {
@@ -136,7 +166,7 @@ export async function checkStatus(provider: Provider, s: ProviderSettings): Prom
   if (version.code === -1) {
     return { provider, installed: false, version: '', auth: `${provider} не найден в PATH`, loggedIn: false };
   }
-  const base = { provider, installed: true, version: version.out.split('\n')[0] ?? '', models: await listModels(provider, env) };
+  const base = { provider, installed: true, version: version.out.split('\n')[0] ?? '', models: await listModels(provider, env), warning: provider === 'codex' ? codexWindowsSandboxWarning(codexConfigToml()) : undefined };
 
   if (provider === 'codex') {
     const login = await run('codex', ['login', 'status'], env);

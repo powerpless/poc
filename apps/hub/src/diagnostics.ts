@@ -66,6 +66,7 @@ export function diagnostics(d: DiagnosticsDeps) {
   if (d.backups.lastError) problems.push(`Ошибка резервного копирования: ${d.backups.lastError}`);
   for (const [p, s] of Object.entries(runner.providers ?? {})) {
     if (s && (s as any).installed === false) problems.push(`${p}: CLI не найден на runner’е.`);
+    if (s && (s as any).warning) problems.push(`${p}: ${(s as any).warning}`);
   }
   for (const a of agents.filter((x) => x.state === 'paused')) problems.push(`Агент ${a.name} (${pname(a.project_id)}) приостановлен: ${a.paused_reason}`);
 

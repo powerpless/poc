@@ -36,7 +36,8 @@
     "restore": "tsx --env-file-if-exists=.env scripts/restore.ts",
     "test:reliability": "tsx scripts/reliability-flow.ts",
     "test:backup": "tsx scripts/backup-flow.ts",
-    "test:soak": "tsx scripts/soak-flow.ts"
+    "test:soak": "tsx scripts/soak-flow.ts",
+    "test:codex-sandbox": "tsx scripts/codex-sandbox-flow.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

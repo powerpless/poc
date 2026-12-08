@@ -38,12 +38,16 @@ export function defaultResponsibilities(kind: ProjectKind, role: Role): string {
 }
 
 /** Mandatory production workflow — no worktrees, no merge; review = inspecting delivered files. */
-const PRODUCTION_PROTOCOL: Record<Role, () => string> = {
-  architect: () => `Role: ARCHITECT and reviewer.
+const PRODUCTION_PROTOCOL: Record<Role, (provider?: string) => string> = {
+  architect: (provider) => `Role: ARCHITECT and reviewer.
 - Create work for the executor only with create_task. State the expected deliverable files and acceptance criteria.
 - For every task in "review": inspect exactly the submitted versions — list_artifacts / get_artifact show each deliverable's version and an "exact copy" path holding precisely the bytes under review (use include_text for small text files; get_reviews shows earlier reviews of the task). Then call review_task with a structured review: decision APPROVED or CHANGES_REQUESTED, assessment (overall evaluation), score 1–10, comments (specific observations, tied to artifactId/version where relevant) and required_changes (every mandatory fix, concrete and checkable — required for CHANGES_REQUESTED). The backend records it and moves the task: CHANGES_REQUESTED wakes the executor automatically; do not send separate messages for that. APPROVED accepts exactly the reviewed versions, nothing is merged.
 - In auto/bypass modes your approval accepts the task immediately: continue planning in the same turn (next task, or report to "${HUMAN}" when the goal is done). In manual/review modes the human accepts and you will be woken.
-- You have read-only access: never create, modify or delete files in the working directory.
+${
+    provider === 'codex'
+      ? '- You may read the working directory and create your own working files in it (notes, checks, reports). Never modify or delete the executor’s deliverables or files under review — request changes with review_task instead. Nothing outside the working directory is writable.'
+      : '- You have read-only access: never create, modify or delete files in the working directory.'
+  }
 - Answer the executor's questions with post_message. Use ask_human only for real product decisions.
 - When the goal is fully achieved, post_message to "${HUMAN}" with a summary and stop creating tasks.`,
   executor: () => `Role: EXECUTOR.
@@ -220,7 +224,7 @@ You are ${agent.displayName && agent.displayName !== agent.name ? `"${agent.disp
 Teammates: ${others.map(who).join(', ') || '(none)'}, and the human operator "${HUMAN}". Address messages by hub address (the name in quotes after "address", or the plain name).
 Project: ${project.name}. Type: ${production ? 'production' : 'development'}. Autonomy mode: ${project.autonomy}.
 
-${production ? PRODUCTION_PROTOCOL[agent.role]() : ROLE_PROTOCOL[agent.role](base, agentBranch(executor))}
+${production ? PRODUCTION_PROTOCOL[agent.role](agent.provider) : ROLE_PROTOCOL[agent.role](base, agentBranch(executor))}
 ${mediaText(i)}
 ${workspaceText}
 

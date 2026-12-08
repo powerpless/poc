@@ -1,4 +1,4 @@
-import type { AgentContextBundle, AgentWithToken, Autonomy, Project, ProviderSettings, Role } from '@agent-hub/shared';
+import type { AgentContextBundle, AgentWithToken, Autonomy, Project, ProjectKind, ProviderSettings, Role } from '@agent-hub/shared';
 import { claudeConnection, codexConnection } from './providers.ts';
 import { buildAgentPrompt } from '@agent-hub/shared/prompt';
 
@@ -64,7 +64,7 @@ function codex(i: InvocationInput, prompt: string): Invocation {
     args.push('-c', `mcp_servers.media.tool_timeout_sec=${MEDIA_TOOL_TIMEOUT_SEC}`);
     env[MEDIA_TOKEN_ENV] = i.media.token;
   }
-  args.push(...codexSandbox(i.project.autonomy, i.agent.role, i.repoGitDir));
+  args.push(...codexSandbox(i.project.autonomy, i.agent.role, i.repoGitDir, i.project.kind));
   const conn = codexConnection(i.settings, i.agent.model);
   args.push(...conn.args);
   args.push('-'); // prompt from stdin
@@ -72,14 +72,22 @@ function codex(i: InvocationInput, prompt: string): Invocation {
 }
 
 /**
- * Codex sandbox per role. Writes are confined to the working directory (-C); the architect is read-only.
- * development: worktree metadata lives in the main repo's .git, so the executor also needs it writable to commit.
- * production: the shared directory is the only writable root (gitDir is empty).
+ * Codex sandbox per role. Writes are confined to the working directory (-C).
+ * development: the architect is read-only (it reviews the executor's branches in the main repo); worktree
+ *   metadata lives in the main repo's .git, so the executor also needs it writable to commit.
+ * production: the shared directory is the only writable root for both roles (gitDir is empty) — the architect
+ *   reads materials and may create working files there; nothing outside it is writable.
+ *
+ * approval_policy="never": `codex exec` has nobody to answer approval prompts. With the CLI's default policy a
+ * command the sandbox does not allow turns into an escalation request that fails ("approval request failed").
+ * With "never" no escalation is requested: commands run inside the sandbox, a denied one returns its error to
+ * the model. The sandbox itself is not widened.
  */
-function codexSandbox(autonomy: Autonomy, role: Role, gitDir: string): string[] {
+export function codexSandbox(autonomy: Autonomy, role: Role, gitDir: string, kind: ProjectKind = 'development'): string[] {
   if (autonomy === 'bypass') return ['--dangerously-bypass-approvals-and-sandbox'];
-  if (role === 'architect') return ['-s', 'read-only'];
-  return gitDir ? ['-s', 'workspace-write', '--add-dir', gitDir] : ['-s', 'workspace-write'];
+  const never = ['-c', 'approval_policy="never"'];
+  if (role === 'architect') return [...never, '-s', kind === 'production' ? 'workspace-write' : 'read-only'];
+  return [...never, ...(gitDir ? ['-s', 'workspace-write', '--add-dir', gitDir] : ['-s', 'workspace-write'])];
 }
 
 function summarizeCodex(line: string): string | null {

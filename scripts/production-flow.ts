@@ -222,7 +222,10 @@ try {
       settings: DEFAULT_PROVIDER_SETTINGS,
     });
   const arch = inv('gpt');
-  assert(arch.args.join(' ').includes('-s read-only') && arch.stdin.includes('Type: production') && arch.stdin.includes('never create, modify or delete files'), 'architect: read-only sandbox + production protocol');
+  assert(
+    arch.args.join(' ').includes('-s workspace-write') && !arch.args.includes('--add-dir') && arch.args.includes('approval_policy="never"') && arch.stdin.includes('Type: production') && arch.stdin.includes('create your own working files'),
+    'codex architect: writes confined to the workdir, no approval prompts + production protocol',
+  );
   assert(arch.stdin.includes(PRODUCTION_RESPONSIBILITIES.architect) && !arch.stdin.includes('git diff'), 'architect: production default responsibilities, no git review');
   const exe = inv('claude');
   assert(exe.stdin.includes(`Working directory (shared by the whole team, project type: production): ${workdir}`) && exe.stdin.includes('No git commit or merge is required'), 'executor: shared workdir + no-git completion');

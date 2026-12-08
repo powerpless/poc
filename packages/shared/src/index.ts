@@ -723,6 +723,8 @@ export interface ProviderStatus {
   loggedIn: boolean | null;
   /** Models offered by the CLI (codex: `codex debug models`; claude: aliases from `claude --help` + known ids). */
   models?: ModelOption[];
+  /** Problem that does not stop the CLI from starting but breaks agent turns (e.g. Codex Windows sandbox not set up). */
+  warning?: string;
   /** Result of the last "test connection" run. */
   test?: { ok: boolean; at: string; ms: number; output: string };
   /** Output of an in-flight / last login, logout or test command. */
