@@ -2,12 +2,12 @@
   "name": "@agent-hub/desktop",
   "version": "0.1.0",
   "private": true,
-  "description": "Agent Hub desktop: hub UI + embedded runner for local codex/claude CLIs",
+  "description": "Agent Hub desktop: embedded hub + UI + runner for the local codex/claude CLIs",
   "main": "dist/main.cjs",
   "scripts": {
-    "build": "esbuild src/main.ts --bundle --platform=node --format=cjs --target=node22 --external:electron --outfile=dist/main.cjs && esbuild src/preload.ts --bundle --platform=node --format=cjs --external:electron --outfile=dist/preload.cjs",
-    "start": "npm run build && electron .",
-    "dist": "npm run build && electron-builder --win --publish never"
+    "build": "node build.mjs",
+    "start": "node build.mjs && electron .",
+    "dist": "node build.mjs --web && electron-builder --win --publish never"
   },
   "devDependencies": {
     "electron": "^45.6.1",
@@ -20,7 +20,8 @@
     "appId": "dev.agenthub.desktop",
     "productName": "Agent Hub",
     "files": [
-      "dist/**",
+      "dist/main.cjs",
+      "dist/preload.cjs",
       "src/settings.html",
       "package.json"
     ],
@@ -49,7 +50,17 @@
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "perMachine": false
-    }
+    },
+    "extraResources": [
+      {
+        "from": "dist/hub.mjs",
+        "to": "hub/hub.mjs"
+      },
+      {
+        "from": "../web/dist",
+        "to": "web"
+      }
+    ]
   },
   "author": "Agent Hub"
 }
