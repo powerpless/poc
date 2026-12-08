@@ -25,6 +25,7 @@ import { ReviewHistory, reviewState } from './Reviews.tsx';
 import { ArtifactLink, ArtifactViewer, ViewerProvider, type ViewerTarget } from './ArtifactViewer.tsx';
 import { ProfilesView } from './Profiles.tsx';
 import { TemplateSelect, TemplatesView, WorkflowPanel } from './Workflow.tsx';
+import { ToolsView } from './Tools.tsx';
 
 const AUTONOMY_INFO: Record<Autonomy, string> = {
   manual: 'Каждую задачу и каждое слияние / приёмку результата одобряете вы',
@@ -90,13 +91,22 @@ function Login({ onLogin }: { onLogin: (a: Auth) => void }) {
 function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
   const api = useMemo(() => new Api(auth), [auth]);
   const [projects, setProjects] = useState<Project[]>([]);
-  const [selected, setSelected] = useState<string | null>(() => (location.hash && !['#settings', '#profiles', '#workflows'].includes(location.hash) ? location.hash.slice(1) : null));
+  const [selected, setSelected] = useState<string | null>(() => (location.hash && !['#settings', '#profiles', '#workflows'].includes(location.hash) && !location.hash.startsWith('#tools') ? location.hash.slice(1) : null));
   const [state, setState] = useState<ProjectState | null>(null);
   const [online, setOnline] = useState(false);
-  const [view, setView] = useState<'project' | 'new' | 'settings' | 'profiles' | 'workflows'>(() =>
-    location.hash === '#settings' ? 'settings' : location.hash === '#profiles' ? 'profiles' : location.hash === '#workflows' ? 'workflows' : 'project',
+  const [view, setView] = useState<'project' | 'new' | 'settings' | 'profiles' | 'workflows' | 'tools'>(() =>
+    location.hash === '#settings'
+      ? 'settings'
+      : location.hash === '#profiles'
+        ? 'profiles'
+        : location.hash === '#workflows'
+          ? 'workflows'
+          : location.hash.startsWith('#tools')
+            ? 'tools'
+            : 'project',
   );
   const [tplVersion, setTplVersion] = useState(0);
+  const [toolsVersion, setToolsVersion] = useState(0);
   /** Bumped on knowledge.updated events so the profiles view reloads. */
   const [kbVersion, setKbVersion] = useState(0);
   const creating = view === 'new';
@@ -126,9 +136,10 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
   }, [loadSettings]);
   useEffect(() => {
     if (view === 'settings' || view === 'profiles' || view === 'workflows') location.hash = view;
+    if (view === 'tools' && !location.hash.startsWith('#tools')) location.hash = 'tools';
   }, [view]);
   useEffect(() => {
-    if (view !== 'settings' && view !== 'profiles' && view !== 'workflows') location.hash = selected ?? '';
+    if (view !== 'settings' && view !== 'profiles' && view !== 'workflows' && view !== 'tools') location.hash = selected ?? '';
     setState(null);
     loadState();
   }, [selected, loadState]);
@@ -142,6 +153,7 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
         if (e.type === 'runner.status') setSettingsData((d) => (d ? { ...d, runner: e.status } : d));
         if (e.type === 'knowledge.updated') setKbVersion((n) => n + 1);
         if (e.type === 'templates.updated') setTplVersion((n) => n + 1);
+        if (e.type === 'tool.updated' || e.type === 'tools.updated') setToolsVersion((n) => n + 1);
         if (e.type === 'settings.updated') setSettingsData((d) => (d ? { ...d, settings: e.settings } : d));
         if (e.type === 'project.updated') loadProjects();
         if (e.type === 'project.deleted') {
@@ -209,6 +221,9 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
             </div>
           ))}
         </nav>
+        <button className={`ghost nav-settings ${view === 'tools' ? 'active' : ''}`} onClick={() => setView('tools')}>
+          🛠 Инструменты
+        </button>
         <button className={`ghost nav-settings ${view === 'workflows' ? 'active' : ''}`} onClick={() => setView('workflows')}>
           🔁 Workflow
         </button>
@@ -229,7 +244,9 @@ function Shell({ auth, onLogout }: { auth: Auth; onLogout: () => void }) {
             {error}
           </div>
         )}
-        {view === 'workflows' ? (
+        {view === 'tools' ? (
+          <ToolsView api={api} refreshKey={toolsVersion} />
+        ) : view === 'workflows' ? (
           <TemplatesView api={api} refreshKey={tplVersion} />
         ) : view === 'profiles' ? (
           <ProfilesView api={api} refreshKey={kbVersion} onOpenProject={(id) => (setView('project'), setSelected(id))} />
@@ -768,7 +785,7 @@ function ApprovalCard({
   onStageDecision: (stageId: string, d: 'approve' | 'changes' | 'reject', comment: string) => void;
 }) {
   const [resp, setResp] = useState('');
-  const kind = { task: 'Новая задача', merge: production ? 'Приёмка результата' : 'Слияние', question: 'Вопрос', escalation: 'Эскалация', knowledge: 'Правило базы знаний', stage: 'Согласование этапа workflow' }[a.kind];
+  const kind = { task: 'Новая задача', merge: production ? 'Приёмка результата' : 'Слияние', question: 'Вопрос', escalation: 'Эскалация', knowledge: 'Правило базы знаний', stage: 'Согласование этапа workflow', tool: 'Платная операция инструмента' }[a.kind];
   return (
     <div className="approval card">
       <div className="small muted">

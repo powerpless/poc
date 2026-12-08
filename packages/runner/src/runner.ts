@@ -22,6 +22,7 @@ import {
 } from '@agent-hub/shared';
 import { buildEnv, checkStatus, login, logout, testConnection, type Streamed } from './providers.ts';
 import { buildInvocation } from './agents.ts';
+import { ToolRunner } from './tools.ts';
 import { MediaMcpHost } from './media-mcp.ts';
 import { ensureWorkdir } from './workdir.ts';
 import { downloadReference, fileBody, ingestFile } from './artifacts.ts';
@@ -96,9 +97,34 @@ export class Runner {
 
   stop() {
     this.stopped = true;
+    this.tools.stop();
     this.ws?.close();
     this.media.stop();
   }
+
+  private secretCache: string[] | null = null;
+  /** Production tools (local queue; state on the hub). */
+  private tools = new ToolRunner({
+    api: (m, p, b) => this.api(m, p, b),
+    workdir: async (projectId) => {
+      const p = await this.project(projectId);
+      if (p.kind !== 'production') throw new Error('инструменты работают в production-проектах');
+      return this.workdirFor(p);
+    },
+    settings: () => this.settings(),
+    log: (m) => this.log(m),
+    secrets: () => {
+      if (!this.secretCache) {
+        this.secretCache = [this.opts.token];
+        void this.settings()
+          .then((s) => {
+            this.secretCache = [this.opts.token, s.elevenlabs.apiKey ?? '', s.git.token ?? '', ...Object.values(s.providers).flatMap((p) => [p.apiKey ?? '', p.oauthToken ?? ''])].filter(Boolean);
+          })
+          .catch(() => {});
+      }
+      return this.secretCache;
+    },
+  });
 
   /** Local MCP server with ElevenLabs tools for executor turns. */
   private media = new MediaMcpHost();
@@ -112,6 +138,8 @@ export class Runner {
       this.log(`connected to ${this.opts.hubUrl}`);
       this.resume().catch((e) => this.log(`resume failed: ${e.message}`));
       this.reportStatus().catch((e) => this.log(`status failed: ${e.message}`));
+      this.tools.reconcile().catch((e) => this.log(`tools reconcile failed: ${e.message}`));
+      this.tools.checkAvailability().catch((e) => this.log(`tools check failed: ${e.message}`));
     };
     ws.onmessage = (ev) => {
       let e: HubEvent;
@@ -176,6 +204,18 @@ export class Runner {
         break;
       case 'settings.updated':
         void this.reportStatus().catch(() => {});
+        this.secretCache = null;
+        void this.tools.refreshLimits().catch(() => {});
+        void this.tools.checkAvailability().catch(() => {});
+        break;
+      case 'tool.dispatch':
+        void this.tools.dispatch(e.executionId).catch((err) => this.log(`tool ${e.executionId}: ${err.message}`));
+        break;
+      case 'tool.cancel':
+        this.tools.cancel(e.executionId);
+        break;
+      case 'tools.check':
+        void this.tools.checkAvailability().catch((err) => this.log(`tools check: ${err.message}`));
         break;
       case 'task.merge':
         this.mergeQueue = this.mergeQueue.then(() => this.merge(e.projectId, e.taskId, e.branch)).catch((err) => this.log(`merge: ${err.message}`));

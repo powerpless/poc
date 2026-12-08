@@ -160,7 +160,7 @@ export interface Message {
 
 /** knowledge: an agent-proposed knowledge-base rule waiting for the user's approval. */
 /** stage: a workflow approval gate (result of a stage, bound to artifact versions). */
-export type ApprovalKind = 'task' | 'merge' | 'question' | 'escalation' | 'knowledge' | 'stage';
+export type ApprovalKind = 'task' | 'merge' | 'question' | 'escalation' | 'knowledge' | 'stage' | 'tool';
 
 export interface Approval {
   id: string;
@@ -179,6 +179,8 @@ export interface Approval {
   kbVersionId: string | null;
   /** stage approvals: the workflow stage. */
   stageId: string | null;
+  /** tool approvals (paid operations): the tool execution waiting for permission. */
+  toolExecutionId?: string | null;
   createdAt: string;
 }
 
@@ -291,7 +293,17 @@ export interface Settings {
   providers: Record<Provider, ProviderSettings>;
   git: GitSettings;
   elevenlabs: ElevenLabsSettings;
+  tools: ToolLimits;
 }
+
+/** Runner-side concurrency limits for production tools. */
+export interface ToolLimits {
+  maxParallel: number;
+  maxHeavy: number;
+  /** GPU operations at the same time (default 1). */
+  maxGpu: number;
+}
+export const DEFAULT_TOOL_LIMITS: ToolLimits = { maxParallel: 3, maxHeavy: 2, maxGpu: 1 };
 
 // --------------------------------------------------------------- artifacts
 
@@ -714,7 +726,15 @@ export type HubEvent =
   /** Runner instruction: start (or re-queue) an agent turn. */
   | { type: 'agent.wake'; projectId: string; agent: string; reason: string }
   /** Runner instruction: merge the executor branch into base. */
-  | { type: 'task.merge'; projectId: string; taskId: string; branch: string };
+  | { type: 'task.merge'; projectId: string; taskId: string; branch: string }
+  /** Runner instruction: a production tool execution was queued. */
+  | { type: 'tool.dispatch'; projectId: string; executionId: string }
+  /** Runner instruction: stop a running execution (and its child processes). */
+  | { type: 'tool.cancel'; projectId: string; executionId: string }
+  /** Runner instruction: re-check tool availability. */
+  | { type: 'tools.check' }
+  | { type: 'tool.updated'; projectId: string; execution: ToolExecution }
+  | { type: 'tools.updated' };
 
 export const HUMAN = 'human';
 export const SYSTEM = 'system';
@@ -772,3 +792,115 @@ export function slugify(name: string, fallback = 'project'): string {
 
 /** Branch an agent works on inside its worktree. */
 export const agentBranch = (agent: string) => `hub/${agent}`;
+
+// ------------------------------------------------------------ production tools
+
+/**
+ * Typed tool parameters. Paths are always relative to the project working directory and checked on the
+ * runner (no "..", no .git / .agent-hub, symlinks resolved). Values are passed as separate argv entries —
+ * never through a shell.
+ */
+export const TOOL_PARAM_TYPES = ['string', 'number', 'integer', 'boolean', 'enum', 'input_path', 'output_path', 'output_dir'] as const;
+export type ToolParamType = (typeof TOOL_PARAM_TYPES)[number];
+
+export interface ToolParam {
+  name: string;
+  type: ToolParamType;
+  description: string;
+  required: boolean;
+  default?: string | number | boolean;
+  enum?: string[];
+  min?: number;
+  max?: number;
+  /** Strings: allowed characters (regex source), e.g. "^[\w .,-]{1,200}$". */
+  pattern?: string;
+}
+
+/** Expected output file(s): a template over the params, "*" matches within one directory. */
+export interface ToolOutputSpec {
+  path: string;
+  type: ArtifactType;
+  /** Register as artifacts after success (can be overridden per run). */
+  register: boolean;
+  /** Missing → the execution FAILS. */
+  required: boolean;
+  description?: string;
+}
+
+/** Argument template entry: a string with {param} placeholders, or a group included only when `if` is set/true. */
+export type ToolArg = string | { if: string; args: string[] };
+
+export type ToolAdapter = 'process' | 'elevenlabs_tts';
+export type ToolAvailability = 'unknown' | 'available' | 'unavailable';
+
+export interface ProductionTool {
+  id: string;
+  name: string;
+  description: string;
+  adapter: ToolAdapter;
+  /** Executable (PATH name or absolute path). .bat/.cmd/.ps1 are not allowed (they would need a shell). */
+  command: string;
+  args: ToolArg[];
+  params: ToolParam[];
+  outputs: ToolOutputSpec[];
+  /** Working directory relative to the project directory ('' = project root). */
+  cwd: string;
+  timeoutSec: number;
+  resources: { gpu: boolean; heavy: boolean };
+  /** Agent roles allowed to run the tool. */
+  roles: Role[];
+  enabled: boolean;
+  /** Paid external operation: needs the related service enabled; in manual mode every run needs approval. */
+  paid: boolean;
+  /** 'ffmpeg': parse "-progress pipe:1" against the input duration; 'lines': "PROGRESS 0.42" / "PROGRESS 42%". */
+  progress: 'none' | 'ffmpeg' | 'lines';
+  /** output_path param that receives stdout (e.g. ffprobe JSON). */
+  stdoutTo: string | null;
+  builtin: boolean;
+  availability: ToolAvailability;
+  availabilityDetail: string;
+  checkedAt: string | null;
+  version: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export const TOOL_EXECUTION_STATUSES = ['QUEUED', 'RUNNING', 'COMPLETED', 'FAILED', 'CANCELLED', 'INTERRUPTED'] as const;
+export type ToolExecutionStatus = (typeof TOOL_EXECUTION_STATUSES)[number];
+export const TOOL_TERMINAL: ToolExecutionStatus[] = ['COMPLETED', 'FAILED', 'CANCELLED', 'INTERRUPTED'];
+
+export interface ToolExecution {
+  id: string;
+  projectId: string;
+  toolId: string;
+  toolName: string;
+  /** Frozen copy of the tool definition at queue time. */
+  tool: ProductionTool;
+  params: Record<string, string | number | boolean>;
+  requestedBy: string;
+  taskId: string | null;
+  stageId: string | null;
+  stageAttempt: number | null;
+  status: ToolExecutionStatus;
+  /** Queued but waiting for the user's permission (paid operation in manual mode). */
+  awaitingApproval: boolean;
+  cancelRequested: boolean;
+  registerOutputs: boolean;
+  progress: number | null;
+  exitCode: number | null;
+  error: string;
+  /** Captured stdout (when not redirected to a file), truncated. */
+  result: string;
+  outputs: { path: string; size: number }[];
+  artifacts: ArtifactRef[];
+  /** Finished after its stage attempt was superseded: outputs were not registered, nobody was woken. */
+  stale: boolean;
+  queuedAt: string;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
+/** Runner → hub: one execution's spec, with the project directory resolved by the runner. */
+export interface ToolJob {
+  execution: ToolExecution;
+}

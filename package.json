@@ -25,7 +25,8 @@
     "test:review:live": "tsx scripts/review-live.ts",
     "test:knowledge": "tsx scripts/knowledge-flow.ts",
     "test:workflow": "tsx scripts/workflow-flow.ts && tsx scripts/workflow-rules.ts",
-    "test:viewer": "tsx scripts/viewer-flow.ts"
+    "test:viewer": "tsx scripts/viewer-flow.ts",
+    "test:tools": "tsx scripts/tools-flow.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

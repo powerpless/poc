@@ -1,3 +1,4 @@
+import { ToolEngine } from './tools.ts';
 import { WorkflowEngine } from './workflow.ts';
 import { KnowledgeBase, tokens as kbTokens } from './knowledge.ts';
 import { ArtifactRegistry } from './artifacts.ts';
@@ -5,6 +6,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_ELEVENLABS_SETTINGS,
+  DEFAULT_TOOL_LIMITS,
   dirsOverlap,
   normalizeProjectRelPath,
   type ProjectKind,
@@ -22,6 +24,7 @@ import {
   DEFAULT_GIT_SETTINGS,
   DEFAULT_PROVIDER_SETTINGS,
   type ElevenLabsSettings,
+  type ToolLimits,
   type GitSettings,
   type Media,
   HUMAN,
@@ -212,6 +215,7 @@ const toApproval = (r: Row): Approval => ({
   response: r.response,
   kbVersionId: r.kb_version_id ?? null,
   stageId: r.stage_id ?? null,
+  toolExecutionId: r.tool_execution_id ?? null,
   artifactVersions: parseRefs(r.artifact_versions),
   createdAt: r.created_at,
 });
@@ -253,11 +257,13 @@ export class Store {
   readonly kb: KnowledgeBase;
   /** Workflow engine (sequential stages over tasks / reviews / approvals). */
   readonly workflow: WorkflowEngine;
+  readonly tools: ToolEngine;
 
   constructor(private db: DatabaseSync) {
     this.artifacts = new ArtifactRegistry(db, (e) => this.emit(e));
     this.kb = new KnowledgeBase(db, (e) => this.emit(e));
     this.workflow = new WorkflowEngine(db, this);
+    this.tools = new ToolEngine(db, this);
   }
 
   on(fn: (e: HubEvent) => void) {
@@ -1039,6 +1045,9 @@ export class Store {
           this.postMessage(pid, HUMAN, this.architectOf(pid).name, `Cancelled "${task.title}" after repeated rejections.${response ? `\n${response}` : ''}`, task.id);
         }
         break;
+      case 'tool':
+        this.tools.onApprovalDecision(a.toolExecutionId, ok, response);
+        break;
       case 'stage':
         // The generic approval card: approve = accept the result, reject = reject it (richer choices via /api/workflow).
         if (a.stageId) this.workflow.decide(a.stageId, ok ? 'approve' : 'reject', response, undefined, true);
@@ -1208,11 +1217,22 @@ export class Store {
     }
     const g = this.db.prepare('SELECT value FROM settings WHERE key = ?').get('git');
     const el = this.db.prepare('SELECT value FROM settings WHERE key = ?').get('elevenlabs');
+    const tl = this.db.prepare('SELECT value FROM settings WHERE key = ?').get('tools');
     return {
       providers,
       git: { ...DEFAULT_GIT_SETTINGS, ...(g ? JSON.parse(String(g.value)) : {}) },
       elevenlabs: { ...DEFAULT_ELEVENLABS_SETTINGS, ...(el ? JSON.parse(String(el.value)) : {}) },
+      tools: { ...DEFAULT_TOOL_LIMITS, ...(tl ? JSON.parse(String(tl.value)) : {}) },
     };
+  }
+
+  updateToolLimits(patch: Partial<ToolLimits>): Settings {
+    const next: ToolLimits = { ...this.getSettingsRaw().tools };
+    for (const k of ['maxParallel', 'maxHeavy', 'maxGpu'] as const) if (patch[k] !== undefined) next[k] = Math.max(1, Math.min(32, Math.floor(patch[k]!)));
+    this.db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run('tools', JSON.stringify(next));
+    const settings = this.getSettings();
+    this.emit({ type: 'settings.updated', settings });
+    return settings;
   }
 
   updateElevenLabsSettings(patch: Partial<ElevenLabsSettings>): Settings {
@@ -1282,7 +1302,7 @@ export class Store {
     }
     const { token, ...git } = raw.git;
     const { apiKey: elKey, ...elevenlabs } = raw.elevenlabs;
-    return { providers, git: { ...git, hasToken: !!token }, elevenlabs: { ...elevenlabs, hasApiKey: !!elKey } };
+    return { providers, git: { ...git, hasToken: !!token }, elevenlabs: { ...elevenlabs, hasApiKey: !!elKey }, tools: raw.tools };
   }
 
   /** Secrets: undefined = keep, '' = clear, value = replace. */

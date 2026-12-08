@@ -12,6 +12,7 @@ import { RunnerRpc } from './runner-rpc.ts';
 import { registerProfileFileDownload, registerProfileRoutes } from './profiles-api.ts';
 import { registerWorkflowRoutes } from './workflow-api.ts';
 import { registerArtifactFileRoutes } from './artifact-files.ts';
+import { registerToolRoutes } from './tools-api.ts';
 import { ElevenLabs, ElevenLabsError } from '@agent-hub/shared/elevenlabs';
 import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
@@ -87,6 +88,7 @@ app.setErrorHandler((err, _req, reply) => {
 const sockets = new Set<{ send: (s: string) => void }>();
 const runnerSockets = new Set<{ send: (s: string) => void }>();
 const runnerRpc = new RunnerRpc(runnerSockets);
+store.tools.ingest = (projectId, path) => runnerRpc.ingest(projectId, path);
 const SHA_RE = /^[a-f0-9]{64}$/;
 store.on((e: HubEvent) => {
   const payload = JSON.stringify(e);
@@ -374,6 +376,7 @@ app.register(async (api) => {
   // ---- profiles & knowledge base
   registerProfileRoutes(api, store, PROFILE_DIR);
   registerWorkflowRoutes(api, store);
+  registerToolRoutes(api, store);
   registerArtifactFileRoutes(null, api, { store, artifactDir: ARTIFACT_DIR, adminToken: ADMIN_TOKEN ?? '', isAdmin: (req) => !!ADMIN_TOKEN && safeEq(bearer(req), ADMIN_TOKEN) });
 
   // ---- artifacts

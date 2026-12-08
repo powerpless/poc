@@ -17,7 +17,9 @@ import {
   type Message,
   type ProfileFile,
   type ReferenceFetchRequest,
+  type ProductionTool,
   type Task,
+  type ToolExecution,
 } from '@agent-hub/shared';
 import type { Store } from './store.ts';
 
@@ -342,6 +344,105 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
           `Review by the other agent: ${ctx.stage.requiresReview ? 'yes' : 'no'}; user approval: ${ctx.stage.requiresApproval ? 'yes' : 'no'}`,
         ];
         return lines.filter(Boolean).join('\n');
+      }),
+  );
+
+  // ------------------------------------------------------------ production tools
+  const fmtTool = (t: ProductionTool) =>
+    `${t.id} — ${t.name}${t.paid ? ' [PAID]' : ''}${t.resources.gpu ? ' [GPU]' : t.resources.heavy ? ' [heavy]' : ''} · ${t.availability}` +
+    (t.availability === 'unavailable' && t.availabilityDetail ? ` (${t.availabilityDetail})` : '');
+  const fmtExec = (e: ToolExecution, log = '') =>
+    [
+      `${e.id} · ${e.toolName} · ${e.status}${e.awaitingApproval ? ' (waiting for the user\'s permission — paid operation)' : ''}${e.cancelRequested && !['CANCELLED'].includes(e.status) ? ' (cancel requested)' : ''}`,
+      e.progress != null ? `progress: ${Math.round(e.progress * 100)}%` : '',
+      `params: ${JSON.stringify(e.params)}`,
+      e.taskId ? `task: ${e.taskId}` : '',
+      e.stageId ? `workflow stage attempt: ${e.stageAttempt}${e.stale ? ' — STALE (superseded; outputs not registered)' : ''}` : '',
+      e.error ? `error: ${e.error}` : '',
+      e.exitCode != null ? `exit code: ${e.exitCode}` : '',
+      e.outputs.length ? `outputs (${e.outputs.length}): ${e.outputs.slice(0, 30).map((o) => o.path).join(', ')}${e.outputs.length > 30 ? ' …' : ''}` : '',
+      e.artifacts.length ? `registered artifacts: ${e.artifacts.map((a) => `${a.path} → ${a.artifactId} v${a.version}`).join(', ')} (not approved — review/submit as usual)` : '',
+      e.result ? `result (stdout):\n${e.result.slice(0, 8000)}` : '',
+      log ? `log (tail):\n${log.slice(-3000)}` : '',
+    ]
+      .filter(Boolean)
+      .join('\n');
+  const myTools = () => store.tools.listTools().filter((t) => t.enabled && t.roles.includes(agentRole()));
+
+  server.registerTool(
+    'list_production_tools',
+    { description: 'Production tools you may run on the local runner (id, name, flags, availability). Use get_production_tool for parameters.' },
+    () => guard(() => myTools().map(fmtTool).join('\n') || 'No production tools are available for your role.'),
+  );
+
+  server.registerTool(
+    'get_production_tool',
+    { description: 'Description, typed parameters and expected outputs of one production tool.', inputSchema: { tool_id: z.string() } },
+    ({ tool_id }) =>
+      guard(() => {
+        const t = myTools().find((x) => x.id === tool_id);
+        if (!t) throw new Error(`tool "${tool_id}" is not available for your role (see list_production_tools)`);
+        return [
+          fmtTool(t),
+          t.description,
+          `timeout: ${t.timeoutSec}s`,
+          'parameters:',
+          ...t.params.map(
+            (p) =>
+              `- ${p.name} (${p.type}${p.required ? ', required' : ''}${p.default !== undefined ? `, default ${JSON.stringify(p.default)}` : ''}${p.enum ? `, one of ${p.enum.join('|')}` : ''}${p.min !== undefined ? `, min ${p.min}` : ''}${p.max !== undefined ? `, max ${p.max}` : ''}): ${p.description}`,
+          ),
+          'outputs:',
+          ...t.outputs.map((o) => `- ${o.path} → ${o.type}${o.register ? ' (registered as artifact)' : ''}${o.required ? '' : ' (optional)'}`),
+          'Paths are relative to the project directory.',
+        ].join('\n');
+      }),
+  );
+
+  server.registerTool(
+    'run_production_tool',
+    {
+      description:
+        'Queue a production tool on the runner. Returns at once with an execution id — the tool runs asynchronously. ' +
+        'Do NOT poll: you are woken with the result when it finishes (then call get_tool_execution). End your turn or continue other work. ' +
+        'Identical runs (same tool, params, task and stage attempt) are not started twice. Outputs become artifacts but are NOT approved — submit them for review as usual.',
+      inputSchema: {
+        tool_id: z.string(),
+        params: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).default({}),
+        task_id: z.string().optional().describe('Your task this run belongs to (recommended)'),
+        register_outputs: z.boolean().optional().describe('Register declared outputs as artifacts (default true)'),
+        request_id: z.string().max(100).optional().describe('Idempotency key for retries'),
+        rerun: z.boolean().optional().describe('Run again although an identical run already completed'),
+      },
+    },
+    ({ tool_id, params, task_id, register_outputs, request_id, rerun }) =>
+      guard(() => {
+        const r = store.tools.run(pid, agent.name, { toolId: tool_id, params, taskId: task_id, registerOutputs: register_outputs, requestId: request_id, rerun });
+        return r.duplicate
+          ? `An identical execution already exists — not started again:\n${fmtExec(r.execution)}`
+          : `Queued ${r.execution.id}${r.execution.awaitingApproval ? ' — waiting for the user\'s permission (paid operation in manual mode)' : ''}. You will be woken when it finishes; do not poll.`;
+      }),
+  );
+
+  server.registerTool(
+    'get_tool_execution',
+    { description: 'State, progress, outputs, registered artifacts and log tail of a tool execution.', inputSchema: { execution_id: z.string() } },
+    ({ execution_id }) =>
+      guard(() => {
+        const e = store.tools.getExecution(execution_id);
+        if (e.projectId !== pid) throw new Error('execution belongs to another project');
+        return fmtExec(e, store.tools.getLog(e.id));
+      }),
+  );
+
+  server.registerTool(
+    'cancel_tool_execution',
+    { description: 'Cancel a queued or running tool execution (the process and its child processes are stopped).', inputSchema: { execution_id: z.string() } },
+    ({ execution_id }) =>
+      guard(() => {
+        const e = store.tools.getExecution(execution_id);
+        if (e.projectId !== pid) throw new Error('execution belongs to another project');
+        const c = store.tools.cancel(e.id, agent.name);
+        return c.status === 'CANCELLED' ? `Cancelled ${c.id}.` : `Cancellation of ${c.id} requested — the runner stops the process.`;
       }),
   );
 

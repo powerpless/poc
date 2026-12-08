@@ -226,6 +226,50 @@ export function openDb(path: string): DatabaseSync {
     );
     CREATE INDEX IF NOT EXISTS workflow_runs_project ON workflow_runs(project_id, created_at);
 
+    CREATE TABLE IF NOT EXISTS production_tools (
+      id TEXT PRIMARY KEY,
+      def TEXT NOT NULL,
+      builtin INTEGER NOT NULL DEFAULT 0,
+      builtin_rev INTEGER NOT NULL DEFAULT 0,
+      user_edited INTEGER NOT NULL DEFAULT 0,
+      availability TEXT NOT NULL DEFAULT 'unknown',
+      availability_detail TEXT NOT NULL DEFAULT '',
+      checked_at TEXT,
+      version INTEGER NOT NULL DEFAULT 1,
+      created_at TEXT NOT NULL,
+      updated_at TEXT NOT NULL
+    );
+
+    CREATE TABLE IF NOT EXISTS tool_executions (
+      id TEXT PRIMARY KEY,
+      project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+      tool_id TEXT NOT NULL,
+      tool_snapshot TEXT NOT NULL,
+      params TEXT NOT NULL,
+      requested_by TEXT NOT NULL,
+      task_id TEXT,
+      stage_id TEXT,
+      stage_attempt INTEGER,
+      idem_key TEXT NOT NULL,
+      status TEXT NOT NULL,
+      awaiting_approval INTEGER NOT NULL DEFAULT 0,
+      cancel_requested INTEGER NOT NULL DEFAULT 0,
+      register_outputs INTEGER NOT NULL DEFAULT 1,
+      progress REAL,
+      exit_code INTEGER,
+      error TEXT NOT NULL DEFAULT '',
+      result TEXT NOT NULL DEFAULT '',
+      log TEXT NOT NULL DEFAULT '',
+      outputs TEXT NOT NULL DEFAULT '[]',
+      artifacts TEXT NOT NULL DEFAULT '[]',
+      stale INTEGER NOT NULL DEFAULT 0,
+      queued_at TEXT NOT NULL,
+      started_at TEXT,
+      finished_at TEXT
+    );
+    CREATE INDEX IF NOT EXISTS tool_exec_status ON tool_executions(status, queued_at);
+    CREATE INDEX IF NOT EXISTS tool_exec_idem ON tool_executions(project_id, idem_key);
+
     CREATE TABLE IF NOT EXISTS workflow_stages (
       id TEXT PRIMARY KEY,
       run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
@@ -306,4 +350,5 @@ function migrate(db: DatabaseSync) {
   add('workflow_templates', 'user_edited', 'INTEGER NOT NULL DEFAULT 0');
   add('tasks', 'stage_attempt', 'INTEGER');
   add('tasks', 'request_id', 'TEXT');
+  add('approvals', 'tool_execution_id', 'TEXT');
 }
