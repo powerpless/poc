@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
+import { NameButton } from './NameButton.tsx';
 import { KB_CATEGORIES, KB_STATUSES, type KbCategory, type KbEntry, type KbScope, type KbStatus, type KbVersion, type Profile, type ProfileFile } from '@agent-hub/shared';
 import type { Api } from './api.ts';
 import { fmtSize } from './Artifacts.tsx';
@@ -37,11 +38,9 @@ export function ProfilesView({ api, refreshKey, onOpenProject }: { api: Api; ref
     load();
   }, [load, refreshKey]);
 
-  const create = async () => {
-    const name = prompt('Название нового профиля');
-    if (!name?.trim()) return;
+  const create = async (name: string) => {
     try {
-      const p = await api.post<Profile>('/api/profiles', { name: name.trim() });
+      const p = await api.post<Profile>('/api/profiles', { name });
       await load();
       setSelected(p.id);
     } catch (e) {
@@ -67,9 +66,7 @@ export function ProfilesView({ api, refreshKey, onOpenProject }: { api: Api; ref
       <div className="profiles-head">
         <h2>Профили проектов</h2>
         <div className="actions left">
-          <button className="primary" onClick={create}>
-            + Новый профиль
-          </button>
+          <NameButton label="+ Новый профиль" placeholder="Название профиля" onSubmit={create} />
           <label className="file-btn">
             Импорт профиля (JSON)
             <input type="file" accept=".json,application/json" hidden onChange={(e) => e.target.files?.[0] && importProfile(e.target.files[0])} />

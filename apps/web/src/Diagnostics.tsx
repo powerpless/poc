@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { NameButton } from './NameButton.tsx';
 import type { Api } from './api.ts';
 import { fmtSize } from './Artifacts.tsx';
 
@@ -441,17 +442,19 @@ export function ReliabilitySettings({ api, settings, onSaved }: { api: Api; sett
         </div>
       ))}
       <div className="actions left">
-        <button
+        <NameButton
           className="small"
-          onClick={() =>
-            api.post('/api/security/runner-tokens', { name: prompt('Название (например, имя компьютера)') || 'runner' }).then((r) => {
+          label="Выпустить токен runner’а"
+          placeholder="Название (например, имя компьютера)"
+          submitLabel="Выпустить"
+          allowEmpty
+          onSubmit={(name) =>
+            api.post('/api/security/runner-tokens', { name: name || 'runner' }).then((r) => {
               setIssued(r.token);
               loadTokens();
             })
           }
-        >
-          Выпустить токен runner’а
-        </button>
+        />
       </div>
       {issued && (
         <div className="small warn">

@@ -449,3 +449,6 @@ textarea.mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px;
 .backups { margin: 0; padding-left: 18px; }
 .reliability-settings { display: grid; gap: 8px; }
 a.button { display: inline-block; padding: 4px 10px; border: 1px solid var(--border); border-radius: 6px; text-decoration: none; color: inherit; }
+
+.name-button { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
+.name-button input { min-width: 220px; }

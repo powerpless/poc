@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
+import { NameButton } from './NameButton.tsx';
 import type { Agent, Approval, Artifact, Review, StageStatus, Task, WorkflowStage, WorkflowStageDef, WorkflowState, WorkflowTemplate } from '@agent-hub/shared';
 import type { Api } from './api.ts';
 import { TYPE_LABEL } from './Artifacts.tsx';
@@ -292,17 +293,14 @@ export function TemplatesView({ api, refreshKey }: { api: Api; refreshKey: numbe
     <div className="profiles">
       <div className="profiles-head">
         <h2>Шаблоны workflow</h2>
-        <button
-          className="primary"
-          onClick={async () => {
-            const name = prompt('Название шаблона');
-            if (!name?.trim()) return;
-            const created = await run(() => api.post('/api/workflow-templates', { name: name.trim(), stages: [blankStage(0)] }));
+        <NameButton
+          label="+ Новый шаблон"
+          placeholder="Название шаблона"
+          onSubmit={async (name) => {
+            const created = await run(() => api.post('/api/workflow-templates', { name, stages: [blankStage(0)] }));
             if (created) setSelected(created.id);
           }}
-        >
-          + Новый шаблон
-        </button>
+        />
       </div>
       <p className="muted small">
         Последовательные этапы: роль, инструкции, входы и выходы, критерии приёмки, ревью и согласование. Изменения шаблона не затрагивают уже созданные
