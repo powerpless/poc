@@ -11,7 +11,10 @@ import {
   type AgentContextBundle,
   type ArtifactIngestRequest,
   type ArtifactStreamRequest,
+  type StorageRequest,
   type RunnerMetrics,
+  type TurnFailure,
+  classifyFailure,
 
   type ReferenceFetchRequest,
   type GitSettings,
@@ -27,7 +30,7 @@ import { buildEnv, checkStatus, login, logout, testConnection, type Streamed } f
 import { buildInvocation } from './agents.ts';
 import { ToolRunner, findCommand, killTree } from './tools.ts';
 import { cpus, freemem, loadavg, totalmem } from 'node:os';
-import { statfs, stat } from 'node:fs/promises';
+import { statfs, stat, realpath } from 'node:fs/promises';
 import { createReadStream } from 'node:fs';
 import { Readable } from 'node:stream';
 import { isAbsolute, relative } from 'node:path';
@@ -175,12 +178,14 @@ export class Runner {
       agents: { active, queued },
       tools: this.tools.stats(),
       connection: { ...this.conn },
+      projects: this.projectSizes,
     };
   }
 
   /** Every 15 s while connected: liveness + workstation metrics. */
   private async heartbeat() {
     const send = async () => {
+      void this.scanProjectSizes().catch(() => {});
       try {
         await this.api('POST', '/api/runner/status', { host: hostname(), platform: process.platform, metrics: await this.metrics() });
       } catch (e) {
@@ -231,6 +236,7 @@ export class Runner {
       return this.workdirFor(p);
     },
     settings: () => this.settings(),
+    diskProblem: () => this.diskProblem(),
     log: (m) => this.log(m),
     secrets: () => {
       if (!this.secretCache) {
@@ -332,6 +338,10 @@ export class Runner {
         this.secretCache = null;
         void this.tools.refreshLimits().catch(() => {});
         void this.tools.checkAvailability().catch(() => {});
+        break;
+      case 'storage.scan':
+      case 'storage.delete':
+        void this.storageRequest(e.type, e.request);
         break;
       case 'artifact.stream':
         void this.streamArtifact(e.request);
@@ -572,8 +582,15 @@ export class Runner {
 
     const logChunk = (s: string) => this.api('POST', `/api/runner/runs/${run.id}/log`, { chunk: s + '\n' }).catch(() => {});
     let status: 'ok' | 'error' = 'ok';
+    let failure: TurnFailure | null = null;
     let mediaSession: { token: string; close: () => void } | null = null;
     try {
+      // Critical disk space: do not start a CLI that would fail half-way (the hub pauses the agent until space is back).
+      const disk = await this.diskProblem();
+      if (disk) {
+        failure = { kind: 'disk', detail: disk };
+        throw new Error(disk);
+      }
       if (!providerSettings.enabled) throw new Error(`Провайдер ${agent.provider} отключён в настройках`);
       const production = p.kind === 'production';
       const notes: string[] = [];
@@ -660,8 +677,13 @@ export class Runner {
         });
         inv.summarize = (line) => line.trim() || null;
       }
-      const code = await this.exec(inv, cwd, logChunk);
-      if (code !== 0) status = 'error';
+      const res = await this.exec(inv, cwd, logChunk);
+      const code = res.code;
+      if (code !== 0 || res.timedOut) {
+        status = 'error';
+        failure = classifyFailure(res.tail, { timedOut: res.timedOut, exitCode: code });
+        await logChunk(`⚠ turn failed: ${failure.kind}${failure.detail ? ` — ${failure.detail}` : ''}`);
+      }
       // Production: git is optional, the runner never commits on the team's behalf.
       if (!production && agent.role === 'executor' && (await autoCommit(cwd, 'WIP: auto-commit by agent-hub after turn'))) {
         await logChunk('• runner auto-committed leftover changes');
@@ -669,16 +691,135 @@ export class Runner {
       this.log(`■ ${agentName}@${p.name} exited ${code}`);
     } catch (e) {
       status = 'error';
+      failure ??= classifyFailure((e as Error).message);
       await logChunk(`❌ ${(e as Error).message}`);
       this.log(`${agentName}: ${(e as Error).message}`);
     } finally {
       mediaSession?.close();
-      await this.api('POST', `/api/runner/runs/${run.id}/finish`, { status, requeue: hasMore() }).catch(() => {});
+      // Delivered even across a lost connection / hub restart, so the agent never stays "running".
+      await this.reliablePost(`/api/runner/runs/${run.id}/finish`, { status, requeue: hasMore(), failure });
     }
   }
 
-  private exec(inv: ReturnType<typeof buildInvocation>, cwd: string, logChunk: (s: string) => Promise<unknown>): Promise<number> {
+  /** POST with retries (network loss, hub restart): up to ~1 h, then give up (the hub closes lost runs itself). */
+  private async reliablePost(path: string, body: unknown) {
+    for (let i = 0; i < 720 && !this.stopped; i++) {
+      try {
+        await this.api('POST', path, body);
+        return;
+      } catch (e) {
+        if (/→ (4\d\d)/.test((e as Error).message) && !/→ (408|429)/.test((e as Error).message)) return; // rejected for good
+        await new Promise((r) => setTimeout(r, Math.min(5000, 500 * 2 ** Math.min(i, 4))));
+      }
+    }
+  }
+
+  /**
+   * Storage cleanup on the runner. The hub decides WHAT may go (it knows approvals, versions, dependencies);
+   * the runner re-checks every path: relative, inside the project directory (symlinks resolved), never .git,
+   * never an existing artifact file (the hub sends only candidates), files only.
+   */
+  private async storageRequest(kind: 'storage.scan' | 'storage.delete', r: StorageRequest) {
+    const reply = (body: unknown) => this.api('POST', `/api/runner/requests/${r.requestId}`, body).catch(() => {});
+    try {
+      const p = await this.project(r.projectId);
+      if (!p.repoPath || !existsSync(p.repoPath)) return await reply({ ok: true, result: { files: [], dirs: [], deleted: 0, bytes: 0, skipped: [] } });
+      const root = await realpath(p.repoPath);
+      const safe = async (rel: string) => {
+        const norm = String(rel).replace(/\\/g, '/');
+        if (!norm || norm.startsWith('/') || /^[A-Za-z]:/.test(norm) || norm.split('/').includes('..') || norm.split('/')[0] === '.git') return null;
+        const abs = resolve(root, norm);
+        const real = await realpath(abs).catch(() => null);
+        if (!real) return null;
+        const back = relative(root, real);
+        if (back.startsWith('..') || isAbsolute(back)) return null;
+        return real;
+      };
+      if (kind === 'storage.scan') {
+        const files: { path: string; bytes: number }[] = [];
+        for (const rel of r.paths.slice(0, 20_000)) {
+          const abs = await safe(rel);
+          const st = abs ? await stat(abs).catch(() => null) : null;
+          if (st?.isFile()) files.push({ path: rel, bytes: st.size });
+        }
+        const dirs: { path: string; bytes: number }[] = [];
+        for (const rel of r.dirs) {
+          const abs = await safe(rel);
+          if (abs) dirs.push({ path: rel, bytes: await dirSize(abs) });
+        }
+        return await reply({ ok: true, result: { files, dirs } });
+      }
+      let deleted = 0;
+      let bytes = 0;
+      const skipped: string[] = [];
+      const { rm } = await import('node:fs/promises');
+      for (const rel of r.paths.slice(0, 20_000)) {
+        const abs = await safe(rel);
+        const st = abs ? await stat(abs).catch(() => null) : null;
+        if (!abs || !st) {
+          skipped.push(rel);
+          continue;
+        }
+        // Directories only for the re-downloadable reference cache; everything else file by file.
+        if (st.isDirectory() && !String(rel).replace(/\\/g, '/').startsWith('.agent-hub/references')) {
+          skipped.push(rel);
+          continue;
+        }
+        const size = st.isDirectory() ? await dirSize(abs) : st.size;
+        await rm(abs, { recursive: st.isDirectory(), force: true });
+        deleted++;
+        bytes += size;
+      }
+      void this.scanProjectSizes(true).catch(() => {});
+      await reply({ ok: true, result: { deleted, bytes, skipped } });
+    } catch (e) {
+      await reply({ ok: false, error: (e as Error).message });
+    }
+  }
+
+  /** Free space below the critical threshold, or the project quota exceeded → reason; otherwise null. */
+  private async diskProblem(): Promise<string | null> {
+    const lim = (await this.settings()).limits;
+    try {
+      const st = await statfs(this.opts.workspace);
+      const freeMb = Math.round((st.bavail * st.bsize) / 1048576);
+      if (freeMb < lim.criticalFreeMb) return `ENOSPC: free space ${freeMb} MB is below the critical threshold ${lim.criticalFreeMb} MB`;
+    } catch {}
+    if (lim.maxProjectsMb > 0 && this.projectSizes.length) {
+      const mb = Math.round(this.projectSizes.reduce((n, p) => n + p.bytes, 0) / 1048576);
+      if (mb > lim.maxProjectsMb) return `ENOSPC: projects use ${mb} MB, above the limit ${lim.maxProjectsMb} MB`;
+    }
+    return null;
+  }
+
+  // ------------------------------------------------------------ project sizes
+  private projectSizes: NonNullable<RunnerMetrics['projects']> = [];
+  private sizingAt = 0;
+
+  /** Sizes of project directories (incl. .agent-hub/versions snapshots and references), refreshed every 5 min. */
+  private async scanProjectSizes(force = false) {
+    if (!force && Date.now() - this.sizingAt < Number(process.env.RUNNER_SIZE_SCAN_MS ?? 5 * 60_000)) return;
+    this.sizingAt = Date.now();
+    const projects: Project[] = await this.api('GET', '/api/runner/projects').catch(() => []);
+    const out: NonNullable<RunnerMetrics['projects']> = [];
+    for (const p of projects) {
+      if (!p.repoPath || !existsSync(p.repoPath)) continue;
+      out.push({
+        projectId: p.id,
+        bytes: await dirSize(p.repoPath),
+        versionsBytes: await dirSize(join(p.repoPath, '.agent-hub', 'versions')),
+        referencesBytes: await dirSize(join(p.repoPath, '.agent-hub', 'references')),
+        scannedAt: new Date().toISOString(),
+      });
+    }
+    this.projectSizes = out;
+  }
+
+  /** Run the CLI; returns the exit code plus the output tail (for failure classification). */
+  private exec(inv: ReturnType<typeof buildInvocation>, cwd: string, logChunk: (s: string) => Promise<unknown>): Promise<{ code: number; tail: string; timedOut: boolean }> {
     return new Promise((resolveExit) => {
+      let timedOut = false;
+      let rawTail = '';
       const child = spawn(inv.command, inv.args, {
         cwd,
         env: buildEnv(inv, this.gitIdentity),
@@ -688,8 +829,9 @@ export class Runner {
       this.children.add(child);
       child.on('close', () => this.children.delete(child));
       const timeout = setTimeout(() => {
-        void logChunk('⏱ turn timed out, killing');
-        child.kill();
+        timedOut = true;
+        void logChunk('⏱ turn timed out, killing the CLI and its child processes');
+        killTree(child);
       }, this.opts.turnTimeoutMs ?? 30 * 60_000);
 
       let buffer: string[] = [];
@@ -700,6 +842,7 @@ export class Runner {
       const flusher = setInterval(flush, 1000);
 
       createInterface({ input: child.stdout }).on('line', (line) => {
+        rawTail = (rawTail + line + '\n').slice(-4000);
         const s = inv.summarize(line);
         if (s) buffer.push(s);
       });
@@ -709,13 +852,14 @@ export class Runner {
       });
       child.on('error', (err) => {
         buffer.push(`❌ failed to start ${inv.command}: ${err.message}`);
+        stderrTail += `\n${err.message}`;
       });
       child.on('close', (code) => {
         clearTimeout(timeout);
         clearInterval(flusher);
         if (code !== 0 && stderrTail.trim()) buffer.push(`stderr:\n${stderrTail.trim()}`);
         flush();
-        resolveExit(code ?? 1);
+        resolveExit({ code: code ?? 1, tail: `${rawTail}\n${stderrTail}`, timedOut });
       });
       child.stdin.end(inv.stdin);
     });
@@ -814,4 +958,26 @@ export class Runner {
     this.log(`merge ${branch} → ${p.baseBranch}: ${ok ? 'ok' : 'failed'}`);
     await this.api('POST', '/api/runner/merge-result', { projectId, taskId, ok, info });
   }
+}
+
+/** Total size of a directory tree (bytes); symlinks are not followed. */
+async function dirSize(root: string): Promise<number> {
+  const { readdir, lstat } = await import('node:fs/promises');
+  let total = 0;
+  const stack = [root];
+  while (stack.length) {
+    const d = stack.pop()!;
+    let entries: import('node:fs').Dirent[];
+    try {
+      entries = await readdir(d, { withFileTypes: true });
+    } catch {
+      continue;
+    }
+    for (const e of entries) {
+      const p = join(d, e.name);
+      if (e.isDirectory()) stack.push(p);
+      else if (e.isFile()) total += (await lstat(p).catch(() => null))?.size ?? 0;
+    }
+  }
+  return total;
 }

@@ -11,6 +11,9 @@ import { diffLines, jsonTokens, viewKind } from '../apps/web/src/viewer-utils.ts
 const PORT = 9600 + Math.floor(Math.random() * 100);
 const BASE = `http://127.0.0.1:${PORT}`;
 const ADMIN = 'viewer-admin';
+// The runner has its own token (never the admin token).
+const RUNNER_TOKEN = `${ADMIN}-runner-token`;
+const tokenFor = (path: string) => (String(path).includes('/api/runner/') ? RUNNER_TOKEN : ADMIN);
 const dir = mkdtempSync(join(tmpdir(), 'hub-viewer-'));
 const CHROME = process.env.CHROME ?? 'C:/Program Files/Google/Chrome/Application/chrome.exe';
 
@@ -28,7 +31,7 @@ async function until<T>(fn: () => Promise<T | undefined | false>, what: string, 
   }
   throw new Error('timeout waiting for ' + what);
 }
-const call = async (method: string, path: string, body?: unknown, token = ADMIN) => {
+const call = async (method: string, path: string, body?: unknown, token = tokenFor(path)) => {
   const r = await fetch(BASE + path, {
     method,
     headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
@@ -103,7 +106,7 @@ const ffmpeg = (args: string[]) => execFileSync('ffmpeg', ['-hide_banner', '-log
 
 let hub: ChildProcess;
 let chrome: ChildProcess | null = null;
-const runner = new Runner({ hubUrl: BASE, token: ADMIN, workspace: join(dir, 'ws'), log: () => {}, agentCommand: { command: process.execPath, args: [resolve('scripts/mock-agent.mjs')] } });
+const runner = new Runner({ hubUrl: BASE, token: RUNNER_TOKEN, workspace: join(dir, 'ws'), log: () => {}, agentCommand: { command: process.execPath, args: [resolve('scripts/mock-agent.mjs')] } });
 try {
   // ================================================================ unit
   console.log('\n  viewer helpers');
@@ -138,7 +141,7 @@ try {
 
   // ================================================================ setup
   hub = spawn(process.execPath, ['--import', 'tsx', 'apps/hub/src/index.ts'], {
-    env: { ...process.env, HUB_PORT: String(PORT), HUB_ADMIN_TOKEN: ADMIN, HUB_DB_PATH: join(dir, 'hub.db'), LOG_LEVEL: 'warn' },
+    env: { ...process.env, HUB_PORT: String(PORT), HUB_ADMIN_TOKEN: ADMIN, HUB_RUNNER_TOKEN: RUNNER_TOKEN, HUB_DB_PATH: join(dir, 'hub.db'), LOG_LEVEL: 'warn' },
     stdio: ['ignore', 'inherit', 'inherit'],
   });
   await until(() => fetch(`${BASE}/api/health`).then((r) => r.ok), 'hub');

@@ -10,6 +10,9 @@ import type { HubEvent } from '../packages/shared/src/index.ts';
 const PORT = 9800 + Math.floor(Math.random() * 100);
 const BASE = `http://127.0.0.1:${PORT}`;
 const ADMIN = 'wf-admin';
+// The runner has its own token (never the admin token).
+const RUNNER_TOKEN = `${ADMIN}-runner-token`;
+const tokenFor = (path: string) => (String(path).includes('/api/runner/') ? RUNNER_TOKEN : ADMIN);
 const dir = mkdtempSync(join(tmpdir(), 'hub-wf-'));
 const LOG = join(dir, 'mock.log');
 process.env.MOCK_LOG = LOG;
@@ -34,7 +37,7 @@ const runsOf = (project: string) =>
 let hub: ChildProcess;
 const startHub = () => {
   hub = spawn(process.execPath, ['--import', 'tsx', 'apps/hub/src/index.ts'], {
-    env: { ...process.env, HUB_PORT: String(PORT), HUB_ADMIN_TOKEN: ADMIN, HUB_DB_PATH: join(dir, 'hub.db'), LOG_LEVEL: 'warn' },
+    env: { ...process.env, HUB_PORT: String(PORT), HUB_ADMIN_TOKEN: ADMIN, HUB_RUNNER_TOKEN: RUNNER_TOKEN, HUB_DB_PATH: join(dir, 'hub.db'), LOG_LEVEL: 'warn' },
     stdio: ['ignore', 'inherit', 'inherit'],
   });
   return until(() => fetch(`${BASE}/api/health`).then((r) => r.ok), 'hub');
@@ -42,7 +45,7 @@ const startHub = () => {
 const call = async (method: string, path: string, body?: unknown) => {
   const r = await fetch(BASE + path, {
     method,
-    headers: { authorization: `Bearer ${ADMIN}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+    headers: { authorization: `Bearer ${tokenFor(path)}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   return { status: r.status, json: (await r.json().catch(() => ({}))) as any };
@@ -83,7 +86,7 @@ const TEMPLATE = {
   ],
 };
 
-const runner = new Runner({ hubUrl: BASE, token: ADMIN, workspace: join(dir, 'ws'), log: () => {}, agentCommand: { command: process.execPath, args: [resolve('scripts/mock-agent.mjs')] } });
+const runner = new Runner({ hubUrl: BASE, token: RUNNER_TOKEN, workspace: join(dir, 'ws'), log: () => {}, agentCommand: { command: process.execPath, args: [resolve('scripts/mock-agent.mjs')] } });
 try {
   await startHub();
   await runner.start();

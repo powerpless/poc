@@ -44,6 +44,7 @@ export function AgentSettings({
     responsibilities: agent.responsibilities,
     instructions: agent.instructions,
     model: agent.model ?? '',
+    maxRuns: agent.maxRuns == null ? '' : String(agent.maxRuns),
   });
   const [form, setForm] = useState(initial);
   const [customModel, setCustomModel] = useState(false);
@@ -55,7 +56,7 @@ export function AgentSettings({
   useEffect(() => {
     setForm(initial());
     setPreview(null);
-  }, [agent.name, agent.displayName, agent.role, agent.responsibilities, agent.instructions, agent.model]);
+  }, [agent.name, agent.displayName, agent.role, agent.responsibilities, agent.instructions, agent.model, agent.maxRuns]);
 
   useEffect(() => {
     setCustomModel(!!form.model && !models.some((m) => m.id === form.model));
@@ -71,7 +72,8 @@ export function AgentSettings({
     form.role !== agent.role ||
     form.responsibilities !== agent.responsibilities ||
     form.instructions !== agent.instructions ||
-    (form.model || null) !== agent.model;
+    (form.model || null) !== agent.model ||
+    (form.maxRuns === '' ? null : Number(form.maxRuns)) !== agent.maxRuns;
 
   const save = async () => {
     setBusy(true);
@@ -83,6 +85,7 @@ export function AgentSettings({
         responsibilities: form.responsibilities,
         instructions: form.instructions,
         model: form.model.trim() || null,
+        maxRuns: form.maxRuns === '' ? null : Number(form.maxRuns),
       });
       setMsg({ ok: true, text: 'Сохранено. Применится при следующем запуске агента.' });
       setPreview(null);
@@ -160,6 +163,12 @@ export function AgentSettings({
           </span>
         </label>
       </div>
+
+      <label>
+        Лимит запусков агента
+        <input type="number" min={1} max={10000} placeholder="без ограничения" value={form.maxRuns} onChange={(e) => setForm({ ...form, maxRuns: e.target.value })} />
+        <span className="muted small">При достижении агент приостанавливается с понятной причиной; «Продолжить» разрешает ещё столько же запусков. Независим от лимита запусков проекта.</span>
+      </label>
 
       <label>
         Модель

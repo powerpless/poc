@@ -378,7 +378,7 @@ try {
   console.log('\n  supervisor (Windows autostart)');
   const SDIR = join(dir, 'sup');
   const SPORT = PORT + 500;
-  const supEnv = { ...process.env, SUPERVISOR_DIR: SDIR, HUB_PORT: String(SPORT), HUB_DB_PATH: join(SDIR, 'hub.db'), HUB_ADMIN_TOKEN: ADMIN, SUPERVISOR_HEALTH_MS: '1000', SUPERVISOR_HEALTH_GRACE_MS: '1000', LOG_LEVEL: 'warn' };
+  const supEnv = { ...process.env, SUPERVISOR_DIR: SDIR, HUB_PORT: String(SPORT), HUB_DB_PATH: join(SDIR, 'hub.db'), HUB_ADMIN_TOKEN: ADMIN, SUPERVISOR_HEALTH_MS: '1000', SUPERVISOR_HEALTH_GRACE_MS: '30000', LOG_LEVEL: 'warn' };
   sup = spawn(process.execPath, ['scripts/supervisor.mjs', 'run', '--only', 'hub'], { env: supEnv, stdio: 'ignore' });
   const status = () => JSON.parse(readFileSync(join(SDIR, 'supervisor.json'), 'utf8'));
   await until(() => fetch(`http://127.0.0.1:${SPORT}/api/health`).then((x) => x.ok), 'supervised hub up');

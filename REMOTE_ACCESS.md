@@ -18,7 +18,7 @@
 |---|---|---|
 | Вы (администратор) | браузер: токен администратора **один раз** → серверная сессия в cookie `HttpOnly; SameSite=Strict; Secure` (за HTTPS); или вход через Cloudflare Access | весь интерфейс и API |
 | Скрипты администратора | заголовок `Authorization: Bearer <HUB_ADMIN_TOKEN>` | API |
-| Runner | `Authorization: Bearer <HUB_RUNNER_TOKEN>` | только `/api/runner/*` и сокет runner’а |
+| Runner | `Authorization: Bearer <RUNNER_TOKEN>` — собственный токен, выпущенный хабом (на хабе хранится только его SHA-256) | только `/api/runner/*` и сокет runner’а |
 | Агенты (CLI) | персональный токен агента | только `/mcp` |
 
 - Токены **никогда не передаются в URL** (`?token=` отклоняется). Файлы, видео и сокет браузера авторизуются cookie-сессией; плеер и превью — короткоживущими подписанными ссылками на конкретную версию.
@@ -40,24 +40,29 @@ npm run hub                  # окно 1
 npm run runner               # окно 2
 ```
 
-Сгенерируйте **два разных** токена и впишите в `.env`:
+Токены администратора и runner’а **независимы** и никогда не совпадают:
 
-```powershell
-node -e "console.log(crypto.randomBytes(24).toString('hex'))"   # → HUB_ADMIN_TOKEN
-node -e "console.log(crypto.randomBytes(24).toString('hex'))"   # → HUB_RUNNER_TOKEN и HUB_TOKEN (одно и то же значение)
-```
+1. Сгенерируйте токен администратора и впишите в `.env`:
+   ```powershell
+   node -e "console.log(crypto.randomBytes(24).toString('hex'))"   # → HUB_ADMIN_TOKEN
+   ```
+2. Выпустите токен runner’а — хаб сохранит в базе только его хэш, а сам токен запишется в `.env` как `RUNNER_TOKEN`
+   (старые `HUB_TOKEN` / `HUB_RUNNER_TOKEN` будут закомментированы, предыдущий `.env` сохранится рядом):
+   ```powershell
+   npm run runner:token
+   ```
+   Альтернатива — «Настройки → Токены runner’а → Выпустить» (токен показывается один раз).
 
 Минимальный безопасный `.env` для одной машины:
 
 ```ini
 HUB_HOST=127.0.0.1
 HUB_ADMIN_TOKEN=<токен администратора>
-HUB_RUNNER_TOKEN=<токен runner'а>
 HUB_URL=http://localhost:8787
-HUB_TOKEN=<тот же токен runner'а>
+RUNNER_TOKEN=<выпущен командой npm run runner:token>
 ```
 
-Откройте http://localhost:8787 и войдите токеном администратора. Если `HUB_RUNNER_TOKEN` не задан, runner работает на токене администратора (устаревший режим, хаб пишет предупреждение) — разделите их.
+Откройте http://localhost:8787 и войдите токеном администратора. Общего токена больше нет: хаб не принимает токен администратора от runner’а, а runner отказывается запускаться с токеном администратора.
 
 ---
 
@@ -156,7 +161,7 @@ CF_ACCESS_ENFORCE=1
 ## 7. Безопасная конфигурация — чек-лист
 
 - [ ] `HUB_HOST=127.0.0.1` (снаружи хаб доступен только через туннель).
-- [ ] Длинные случайные `HUB_ADMIN_TOKEN` и **отдельный** `HUB_RUNNER_TOKEN`; `.env` не коммитится.
+- [ ] Длинный случайный `HUB_ADMIN_TOKEN`; runner с **собственным** `RUNNER_TOKEN` (`npm run runner:token`); `.env` не коммитится.
 - [ ] Cloudflare Access с политикой на ваш e-mail, `CF_ACCESS_ENFORCE=1`, `CF_ACCESS_ALLOWED_EMAILS`.
 - [ ] `HUB_REMOTE_RUNNER` **не задан** (MCP и эндпоинты runner’а только локальные).
 - [ ] Режим автономности проектов — не `bypass` без необходимости.
@@ -174,12 +179,14 @@ CF_ACCESS_ENFORCE=1
 # хаб (.env на VPS)
 DOMAIN=hub.example.com
 HUB_ADMIN_TOKEN=...
-HUB_RUNNER_TOKEN=...
+# хэш токена runner'а (сам токен на VPS не хранится):
+#   node -e "console.log(require('crypto').createHash('sha256').update(process.argv[1]).digest('hex'))" <RUNNER_TOKEN>
+HUB_RUNNER_TOKEN_SHA256=<sha256 токена runner'а>
 # docker-compose уже задаёт HUB_REMOTE_RUNNER=1, HUB_PUBLIC_URL, HUB_TRUST_PROXY
 
 # runner (.env на рабочей станции)
 HUB_URL=https://hub.example.com
-HUB_TOKEN=<HUB_RUNNER_TOKEN>
+RUNNER_TOKEN=<токен runner'а, например: node -e "console.log('rnr_'+crypto.randomBytes(32).toString('base64url'))">
 RUNNER_MCP_URL=https://hub.example.com
 ```
 
@@ -198,7 +205,7 @@ RUNNER_MCP_URL=https://hub.example.com
 | Симптом | Что проверить |
 |---|---|
 | `scripts\windows\status.ps1`: hub health unreachable | `data\logs\hub.log`; занят ли порт: `netstat -ano | findstr :8787`; не запущен ли второй хаб вручную |
-| Runner offline в настройках | `data\logs\runner.log`; `HUB_TOKEN` = `HUB_RUNNER_TOKEN`; «последняя ошибка» в карточке «Рабочая станция» |
+| Runner offline в настройках | `data\logs\runner.log`; токен runner’а выпущен и не отозван («Настройки → Токены runner’а»), в `.env` runner’а задан `RUNNER_TOKEN`; «последняя ошибка» в карточке «Рабочая станция» |
 | «Сессия: служебная» | runner запущен без входа пользователя — CLI не авторизованы; используйте задачу «при входе» + Autologon |
 | Агенты не логинятся | `codex login status` / `claude` в той же учётной записи; «Настройки → провайдер → Проверить» |
 | `401 Cloudflare Access: …` | `CF_ACCESS_AUD` (AUD Tag приложения), `CF_ACCESS_TEAM_DOMAIN`, e-mail в `CF_ACCESS_ALLOWED_EMAILS`, часы компьютера |

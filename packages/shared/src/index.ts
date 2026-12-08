@@ -41,6 +41,10 @@ export interface Project {
   runCount: number;
   /** Review rejections per task before escalating to a human. */
   maxIterations: number;
+  /** Automatic retries after technical errors (crash, network, timeout) before the agent is paused. */
+  maxTechRetries: number;
+  /** A task running longer than this is paused for the user (0 = no limit). */
+  maxTaskMinutes: number;
   createdAt: string;
 }
 
@@ -61,9 +65,24 @@ export interface Agent {
   responsibilities: string | null;
   /** Free-form operator instructions appended to the prompt. */
   instructions: string;
-  state: 'idle' | 'queued' | 'running' | 'error';
+  state: 'idle' | 'queued' | 'running' | 'error' | 'paused';
   lastRunAt: string | null;
+  /** Per-agent run limit (null = none) and runs counted since the last resume. */
+  maxRuns: number | null;
+  runCount: number;
+  /** Consecutive technical failures (reset by a successful turn). */
+  failCount: number;
+  /** Why the agent is paused / waiting (empty = not paused). */
+  pausedReason: string;
+  pauseKind: AgentPauseKind | '';
+  /** Automatic continuation time (CLI limit reset) or next technical retry. */
+  pausedUntil: string | null;
+  retryAt: string | null;
 }
+
+export type AgentPauseKind = 'cli_limit' | 'cli_auth' | 'tech_errors' | 'run_limit' | 'disk';
+
+
 
 /** Editable agent settings (PATCH /api/projects/:id/agents/:name). */
 export interface AgentSettingsPatch {
@@ -72,6 +91,8 @@ export interface AgentSettingsPatch {
   responsibilities?: string | null;
   instructions?: string;
   model?: string | null;
+  /** Per-agent run limit (null = none). */
+  maxRuns?: number | null;
 }
 
 export const agentLabel = (a: Pick<Agent, 'name' | 'displayName'>) => a.displayName || a.name;
@@ -294,7 +315,31 @@ export interface Settings {
   git: GitSettings;
   elevenlabs: ElevenLabsSettings;
   tools: ToolLimits;
+  limits: LimitSettings;
+  backup: BackupSettings;
 }
+
+/** Limits independent of the autonomy mode (manual / review / auto / bypass). */
+export interface LimitSettings {
+  /** Paid operations: 'always' = every run needs approval; 'over_limit' = only when a daily limit would be exceeded. */
+  paidApproval: 'always' | 'over_limit';
+  paidRunsPerDay: number;
+  /** ElevenLabs characters per day (counted from the texts actually sent). */
+  paidCharsPerDay: number;
+  /** Free space thresholds (MB) for the runner workspace and the hub data directory. */
+  warnFreeMb: number;
+  criticalFreeMb: number;
+  /** Maximum total size of all project directories (MB), 0 = no limit. */
+  maxProjectsMb: number;
+}
+export const DEFAULT_LIMITS: LimitSettings = { paidApproval: 'over_limit', paidRunsPerDay: 20, paidCharsPerDay: 20000, warnFreeMb: 10240, criticalFreeMb: 2048, maxProjectsMb: 0 };
+
+export interface BackupSettings {
+  enabled: boolean;
+  intervalHours: number;
+  keep: number;
+}
+export const DEFAULT_BACKUP: BackupSettings = { enabled: true, intervalHours: 24, keep: 7 };
 
 /** Runner-side concurrency limits for production tools. */
 export interface ToolLimits {
@@ -707,6 +752,8 @@ export interface RunnerMetrics {
   agents: { active: string[]; queued: number };
   tools: { running: number; queued: number; gpuRunning: number };
   connection: { connectedAt: string | null; reconnects: number; lastError: string; lastErrorAt: string | null };
+  /** Size of each project directory (scanned every few minutes). */
+  projects?: { projectId: string; bytes: number; versionsBytes: number; referencesBytes: number; scannedAt: string }[];
 }
 
 export interface ArtifactStreamRequest {
@@ -757,6 +804,8 @@ export type HubEvent =
   | { type: 'task.merge'; projectId: string; taskId: string; branch: string }
   /** Runner instruction: stream a byte range of an artifact version kept only on the runner. */
   | { type: 'artifact.stream'; projectId: string; request: ArtifactStreamRequest }
+  /** Runner instruction: measure / delete files for storage cleanup (paths relative to the project directory). */
+  | { type: 'storage.scan' | 'storage.delete'; projectId: string; request: StorageRequest }
   /** Runner instruction: a production tool execution was queued. */
   | { type: 'tool.dispatch'; projectId: string; executionId: string }
   /** Runner instruction: stop a running execution (and its child processes). */
@@ -933,4 +982,13 @@ export interface ToolExecution {
 /** Runner → hub: one execution's spec, with the project directory resolved by the runner. */
 export interface ToolJob {
   execution: ToolExecution;
+}
+export * from './failures.ts';
+
+/** Hub → runner storage request (cleanup). Paths are relative to the project directory. */
+export interface StorageRequest {
+  requestId: string;
+  projectId: string;
+  paths: string[];
+  dirs: string[];
 }

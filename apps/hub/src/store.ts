@@ -1,4 +1,5 @@
 import { ToolEngine } from './tools.ts';
+import { Reliability } from './reliability.ts';
 import { WorkflowEngine } from './workflow.ts';
 import { KnowledgeBase, tokens as kbTokens } from './knowledge.ts';
 import { ArtifactRegistry } from './artifacts.ts';
@@ -7,6 +8,10 @@ import type { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_ELEVENLABS_SETTINGS,
   DEFAULT_TOOL_LIMITS,
+  DEFAULT_LIMITS,
+  DEFAULT_BACKUP,
+  type LimitSettings,
+  type BackupSettings,
   dirsOverlap,
   normalizeProjectRelPath,
   type ProjectKind,
@@ -25,6 +30,7 @@ import {
   DEFAULT_PROVIDER_SETTINGS,
   type ElevenLabsSettings,
   type ToolLimits,
+  type TurnFailure,
   type GitSettings,
   type Media,
   HUMAN,
@@ -130,6 +136,8 @@ const toProject = (r: Row): Project => ({
   maxRuns: r.max_runs,
   runCount: r.run_count,
   maxIterations: r.max_iterations,
+  maxTechRetries: r.max_tech_retries ?? 3,
+  maxTaskMinutes: r.max_task_minutes ?? 0,
   createdAt: r.created_at,
 });
 const toAgent = (r: Row): Agent => ({
@@ -145,6 +153,13 @@ const toAgent = (r: Row): Agent => ({
   instructions: r.instructions ?? '',
   state: r.state,
   lastRunAt: r.last_run_at,
+  maxRuns: r.max_runs ?? null,
+  runCount: r.run_count ?? 0,
+  failCount: r.fail_count ?? 0,
+  pausedReason: r.paused_reason ?? '',
+  pauseKind: r.pause_kind ?? '',
+  pausedUntil: r.paused_until ?? null,
+  retryAt: r.retry_at ?? null,
 });
 const toTask = (r: Row): Task => ({
   id: r.id,
@@ -258,12 +273,17 @@ export class Store {
   /** Workflow engine (sequential stages over tasks / reviews / approvals). */
   readonly workflow: WorkflowEngine;
   readonly tools: ToolEngine;
+  readonly reliability: Reliability;
 
-  constructor(private db: DatabaseSync) {
+  constructor(
+    private db: DatabaseSync,
+    dataDir = '.',
+  ) {
     this.artifacts = new ArtifactRegistry(db, (e) => this.emit(e));
     this.kb = new KnowledgeBase(db, (e) => this.emit(e));
     this.workflow = new WorkflowEngine(db, this);
     this.tools = new ToolEngine(db, this);
+    this.reliability = new Reliability(db, this, dataDir);
   }
 
   on(fn: (e: HubEvent) => void) {
@@ -330,7 +350,7 @@ export class Store {
 
   updateProject(
     id: string,
-    patch: Partial<Pick<Project, 'name' | 'goal' | 'profileId' | 'repoPath' | 'repoUrl' | 'autoPush' | 'baseBranch' | 'autonomy' | 'status' | 'maxRuns' | 'maxIterations'>>,
+    patch: Partial<Pick<Project, 'name' | 'goal' | 'profileId' | 'repoPath' | 'repoUrl' | 'autoPush' | 'baseBranch' | 'autonomy' | 'status' | 'maxRuns' | 'maxIterations' | 'maxTechRetries' | 'maxTaskMinutes'>>,
   ): Project {
     const before = this.getProject(id);
     if (patch.repoPath) this.assertDirIsolated(patch.repoPath, id);
@@ -347,6 +367,8 @@ export class Store {
       status: 'status',
       maxRuns: 'max_runs',
       maxIterations: 'max_iterations',
+      maxTechRetries: 'max_tech_retries',
+      maxTaskMinutes: 'max_task_minutes',
     };
     for (const [k, v] of Object.entries(patch)) {
       if (v === undefined || !cols[k]) continue;
@@ -452,6 +474,7 @@ export class Store {
       if (patch.responsibilities !== undefined) cols.push(['responsibilities', patch.responsibilities]);
       if (patch.instructions !== undefined) cols.push(['instructions', patch.instructions]);
       if (patch.model !== undefined) cols.push(['model', patch.model?.trim() || null]);
+      if (patch.maxRuns !== undefined) cols.push(['max_runs', patch.maxRuns]);
       for (const [col, v] of cols) this.db.prepare(`UPDATE agents SET ${col} = ? WHERE id = ?`).run(v as any, agent.id);
       this.db.exec('COMMIT');
     } catch (e) {
@@ -538,6 +561,8 @@ export class Store {
     if (p.status !== 'running') return;
     if (agentName === HUMAN || agentName === SYSTEM) return;
     const agent = this.getAgent(projectId, agentName);
+    // A paused agent (CLI limit / expired login / repeated errors / run limit / no disk space) waits for continuation.
+    if (agent.state === 'paused') return;
     // Never start an executor without a concrete task (a direct message is the only exception: it may need an answer).
     if (agent.role === 'executor' && !reason.startsWith('new message from') && !this.hasOpenTask(projectId, agentName)) return;
     // While a workflow waits for approval / is paused, agents are not started (unless the human writes to them).
@@ -632,10 +657,12 @@ export class Store {
     return toTask(r);
   }
 
-  private patchTask(projectId: string, id: string, patch: Partial<Record<'status' | 'assignee' | 'iterations' | 'review_notes' | 'summary' | 'deliverables' | 'artifact_versions' | 'submissions' | 'paused_reason', any>>): Task {
+  private patchTask(projectId: string, id: string, patch: Partial<Record<'status' | 'assignee' | 'iterations' | 'review_notes' | 'summary' | 'deliverables' | 'artifact_versions' | 'submissions' | 'paused_reason' | 'started_at', any>>): Task {
     for (const [k, v] of Object.entries(patch)) {
       this.db.prepare(`UPDATE tasks SET ${k} = ?, updated_at = ? WHERE project_id = ? AND id = ?`).run(v, now(), projectId, id);
     }
+    // Duration limit counts from the first time the task is worked on.
+    if (patch.status === 'in_progress') this.db.prepare('UPDATE tasks SET started_at = COALESCE(started_at, ?) WHERE project_id = ? AND id = ?').run(now(), projectId, id);
     const task = this.getTask(projectId, id);
     this.emit({ type: 'task.updated', projectId, task });
     this.workflow.onTaskChanged(task);
@@ -852,11 +879,20 @@ export class Store {
   }
 
   /** Human: give a paused task another automatic round (resets the fix-cycle counter). */
+  /** Watchdog: the task ran longer than the project's maxTaskMinutes → paused with an escalation for the user. */
+  pauseTaskForDuration(projectId: string, id: string, minutes: number) {
+    const t = this.getTask(projectId, id);
+    if (t.status === 'paused') return;
+    const reason = `Превышена максимальная продолжительность задачи: ${minutes} мин. Задача приостановлена — продолжите (таймер начнётся заново) или отмените.`;
+    this.patchTask(projectId, id, { status: 'paused', paused_reason: reason });
+    this.createApproval(projectId, 'escalation', SYSTEM, id, `Task "${t.title}" exceeded ${minutes} min`, `${reason}\n\nApprove = continue, reject = cancel the task.`, t.artifactVersions);
+  }
+
   resumeTask(projectId: string, id: string, comment = ''): Task {
     const t = this.getTask(projectId, id);
     if (t.status !== 'paused') throw new HubError(`task is ${t.status}, not paused`, 409);
     this.closePendingApprovals(projectId, id, 'escalation', 'approved', comment || 'resumed from the task card');
-    const task = this.patchTask(projectId, id, { status: 'todo', iterations: 0, paused_reason: '' });
+    const task = this.patchTask(projectId, id, { status: 'todo', iterations: 0, paused_reason: '', started_at: now() });
     this.postMessage(projectId, HUMAN, t.assignee, `Another round on "${t.title}". Review notes:\n${t.reviewNotes}${comment ? `\n\nFrom me: ${comment}` : ''}`, id);
     return task;
   }
@@ -1218,12 +1254,32 @@ export class Store {
     const g = this.db.prepare('SELECT value FROM settings WHERE key = ?').get('git');
     const el = this.db.prepare('SELECT value FROM settings WHERE key = ?').get('elevenlabs');
     const tl = this.db.prepare('SELECT value FROM settings WHERE key = ?').get('tools');
+    const lim = this.db.prepare('SELECT value FROM settings WHERE key = ?').get('limits');
+    const bk = this.db.prepare('SELECT value FROM settings WHERE key = ?').get('backup');
     return {
       providers,
       git: { ...DEFAULT_GIT_SETTINGS, ...(g ? JSON.parse(String(g.value)) : {}) },
       elevenlabs: { ...DEFAULT_ELEVENLABS_SETTINGS, ...(el ? JSON.parse(String(el.value)) : {}) },
       tools: { ...DEFAULT_TOOL_LIMITS, ...(tl ? JSON.parse(String(tl.value)) : {}) },
+      limits: { ...DEFAULT_LIMITS, ...(lim ? JSON.parse(String(lim.value)) : {}) },
+      backup: { ...DEFAULT_BACKUP, ...(bk ? JSON.parse(String(bk.value)) : {}) },
     };
+  }
+
+  updateLimits(patch: Partial<LimitSettings>): Settings {
+    const next: LimitSettings = { ...this.getSettingsRaw().limits, ...patch };
+    this.db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run('limits', JSON.stringify(next));
+    const settings = this.getSettings();
+    this.emit({ type: 'settings.updated', settings });
+    return settings;
+  }
+
+  updateBackupSettings(patch: Partial<BackupSettings>): Settings {
+    const next: BackupSettings = { ...this.getSettingsRaw().backup, ...patch };
+    this.db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run('backup', JSON.stringify(next));
+    const settings = this.getSettings();
+    this.emit({ type: 'settings.updated', settings });
+    return settings;
   }
 
   updateToolLimits(patch: Partial<ToolLimits>): Settings {
@@ -1302,7 +1358,7 @@ export class Store {
     }
     const { token, ...git } = raw.git;
     const { apiKey: elKey, ...elevenlabs } = raw.elevenlabs;
-    return { providers, git: { ...git, hasToken: !!token }, elevenlabs: { ...elevenlabs, hasApiKey: !!elKey }, tools: raw.tools };
+    return { providers, git: { ...git, hasToken: !!token }, elevenlabs: { ...elevenlabs, hasApiKey: !!elKey }, tools: raw.tools, limits: raw.limits, backup: raw.backup };
   }
 
   /** Secrets: undefined = keep, '' = clear, value = replace. */
@@ -1370,6 +1426,9 @@ export class Store {
       this.postMessage(projectId, SYSTEM, HUMAN, `Run limit (${p.maxRuns}) reached — project paused. Resume to continue.`, null, false);
       return null;
     }
+    if (this.reliability.beforeRun(projectId, agent)) return null;
+    // A previous turn of this agent that never reported back (runner crash / lost connection) is closed.
+    this.db.prepare("UPDATE runs SET status = 'error', finished_at = ?, failure = ? WHERE project_id = ? AND agent = ? AND status = 'running'").run(now(), JSON.stringify({ kind: 'crash', detail: 'turn lost (runner restarted or disconnected)' }), projectId, agent);
     this.db.prepare('UPDATE projects SET run_count = run_count + 1 WHERE id = ?').run(projectId);
     this.emit({ type: 'project.updated', projectId, project: this.getProject(projectId) });
     const id = shortId('r');
@@ -1396,11 +1455,13 @@ export class Store {
     this.emit({ type: 'run.updated', projectId: run.projectId, run: { ...run, log } });
   }
 
-  finishRun(id: string, status: 'ok' | 'error', requeue: boolean) {
+  finishRun(id: string, status: 'ok' | 'error', requeue: boolean, failure: TurnFailure | null = null) {
     const run = this.getRun(id);
-    this.db.prepare('UPDATE runs SET status = ?, finished_at = ? WHERE id = ?').run(status, now(), id);
+    if (run.status !== 'running') return; // already closed (duplicate report after a reconnect)
+    this.db.prepare('UPDATE runs SET status = ?, finished_at = ?, failure = ? WHERE id = ?').run(status, now(), failure ? JSON.stringify(failure) : null, id);
     this.emit({ type: 'run.updated', projectId: run.projectId, run: this.getRun(id) });
-    this.setAgentState(run.projectId, run.agent, status === 'error' ? 'error' : requeue ? 'queued' : 'idle');
+    const decided = this.reliability.afterRun(run.projectId, run.agent, status, failure, run.reason);
+    if (decided !== 'paused') this.setAgentState(run.projectId, run.agent, decided ?? (status === 'error' ? 'error' : requeue ? 'queued' : 'idle'));
     this.workflow.afterTurn(run.projectId, run.agent);
   }
 }

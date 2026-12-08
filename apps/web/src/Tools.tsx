@@ -121,6 +121,20 @@ function ExecRow({ api, e, project, open, onToggle, onChanged, refreshKey }: { a
           </span>
         </button>
         <span className="small muted exec-time">{dur != null ? fmtDur(dur) : `в очереди с ${fmtTime(e.queuedAt)}`}</span>
+        {['FAILED', 'INTERRUPTED', 'CANCELLED'].includes(e.status) && (
+          <button
+            className="small"
+            title="Запустить заново с теми же параметрами (например, после прерванного рендера)"
+            onClick={() =>
+              api
+                .post(`/api/tool-executions/${e.id}/retry`)
+                .then(onChanged)
+                .catch((x) => setMsg(x.message))
+            }
+          >
+            ↻ Повторить
+          </button>
+        )}
         {active && (
           <button
             className="small ghost danger"

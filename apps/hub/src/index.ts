@@ -2,7 +2,7 @@ import Fastify, { type FastifyReply, type FastifyRequest } from 'fastify';
 import websocket from '@fastify/websocket';
 import fastifyStatic from '@fastify/static';
 import { StreamableHTTPServerTransport } from '@modelcontextprotocol/sdk/server/streamableHttp.js';
-import { existsSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { createReadStream, createWriteStream } from 'node:fs';
@@ -15,6 +15,9 @@ import { registerArtifactFileRoutes } from './artifact-files.ts';
 import { registerToolRoutes } from './tools-api.ts';
 import { Auth, safeEq as safeTokenEq, headerToken, isLocalRequest, loadAuthConfig } from './auth.ts';
 import { RunnerStreams } from './runner-stream.ts';
+import { BackupScheduler, listBackups } from './backup.ts';
+import { StorageManager } from './storage.ts';
+import { ErrorLog, diagnostics, sanitizedReport } from './diagnostics.ts';
 import { ElevenLabs, ElevenLabsError } from '@agent-hub/shared/elevenlabs';
 import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
@@ -43,7 +46,8 @@ const MEDIA_DIR = resolve(process.env.HUB_MEDIA_DIR ?? join(dirname(DB_PATH), 'm
 const db = openDb(DB_PATH);
 // Anything that was mid-run when the hub stopped is retried by the next runner.
 db.exec(`UPDATE agents SET state = 'queued' WHERE state = 'running'; UPDATE runs SET status = 'error', finished_at = datetime('now') WHERE status = 'running';`);
-const store = new Store(db);
+const store = new Store(db, dirname(DB_PATH));
+store.reliability.start();
 
 // Behind cloudflared / a reverse proxy on this machine or a private network: trust its X-Forwarded-* headers.
 const TRUST_PROXY = process.env.HUB_TRUST_PROXY ?? 'loopback,uniquelocal';
@@ -70,8 +74,9 @@ app.addContentTypeParser('application/json', { parseAs: 'string' }, (_req, body,
 // ------------------------------------------------------------------ auth
 
 const auth = new Auth(db, loadAuthConfig());
-if (auth.legacyRunnerToken) {
-  console.warn('[hub] HUB_RUNNER_TOKEN is not set — the runner uses the admin token. Set a separate HUB_RUNNER_TOKEN (and HUB_TOKEN on the runner) to split the permissions.');
+for (const p of auth.cfg.problems) console.error(`[hub] ${p}`);
+if (!auth.runnerCredentialsConfigured()) {
+  console.warn('[hub] No runner token is configured — runners cannot connect. Issue one: npm run runner:token (writes RUNNER_TOKEN to .env).');
 }
 const unauthorized = (reply: FastifyReply, error = 'unauthorized') => reply.code(401).send({ error });
 /** Admin (session / bearer header / Access-gated); cookie sessions also need the CSRF header for changes. */
@@ -91,10 +96,12 @@ const requireRunner = async (req: FastifyRequest, reply: FastifyReply) => {
 /** Files opened by <img>/<video>/<a download>: session cookie or bearer header (never ?token=). */
 const isAdminRequest = async (req: FastifyRequest) => !!(await auth.admin(req));
 
-app.setErrorHandler((err, _req, reply) => {
+const errorLog = new ErrorLog();
+app.setErrorHandler((err, req, reply) => {
   if (err instanceof HubError) return reply.code(err.status).send({ error: err.message });
   if (err instanceof z.ZodError) return reply.code(400).send({ error: 'invalid input', issues: err.issues });
   app.log.error(err);
+  errorLog.push(`${req.method} ${req.url.split('?')[0]}`, (err as Error).message);
   return reply.code((err as any).statusCode ?? 500).send({ error: (err as Error).message });
 });
 
@@ -105,6 +112,29 @@ const runnerSockets = new Set<{ send: (s: string) => void }>();
 const runnerRpc = new RunnerRpc(runnerSockets);
 store.tools.ingest = (projectId, path) => runnerRpc.ingest(projectId, path);
 const runnerStreams = new RunnerStreams(runnerSockets);
+const BACKUP_DIR = resolve(process.env.HUB_BACKUP_DIR ?? join(dirname(DB_PATH), 'backups'));
+const backups = new BackupScheduler(db, BACKUP_DIR, () => store.getSettingsRaw().backup);
+backups.start();
+const storageMgr = new StorageManager(db, store, runnerRpc, ARTIFACT_DIR);
+const HUB_VERSION = (() => {
+  try {
+    return JSON.parse(readFileSync(fileURLToPath(new URL('../../../package.json', import.meta.url)), 'utf8')).version ?? 'dev';
+  } catch {
+    return 'dev';
+  }
+})();
+const STARTED_AT = Date.now();
+const diagDeps = () => ({
+  db,
+  store,
+  auth,
+  backups,
+  storage: storageMgr,
+  errors: errorLog,
+  paths: { db: DB_PATH, data: dirname(DB_PATH), artifacts: ARTIFACT_DIR, profiles: PROFILE_DIR, backups: BACKUP_DIR },
+  startedAt: STARTED_AT,
+  version: HUB_VERSION,
+});
 const SHA_RE = /^[a-f0-9]{64}$/;
 store.on((e: HubEvent) => {
   const payload = JSON.stringify(e);
@@ -211,6 +241,8 @@ app.register(async (api) => {
         autonomy: z.enum(AUTONOMY_LEVELS as [string, ...string[]]).default('review'),
         maxRuns: z.number().int().positive().optional(),
         maxIterations: z.number().int().min(0).max(20).optional(),
+        maxTechRetries: z.number().int().min(0).max(20).optional(),
+        maxTaskMinutes: z.number().int().min(0).max(7 * 24 * 60).optional(),
         architect: providerSchema.optional(),
         executor: providerSchema.optional(),
       })
@@ -234,6 +266,8 @@ app.register(async (api) => {
         status: z.enum(['running', 'paused']).optional(),
         maxRuns: z.number().int().positive().optional(),
         maxIterations: z.number().int().min(0).max(20).optional(),
+        maxTechRetries: z.number().int().min(0).max(20).optional(),
+        maxTaskMinutes: z.number().int().min(0).max(7 * 24 * 60).optional(),
       })
       .parse(req.body);
     return store.updateProject((req.params as any).id, patch as any);
@@ -292,6 +326,29 @@ app.register(async (api) => {
     return store.acceptAsIs(p.id, p.taskId, commentSchema.parse(req.body ?? {}).comment);
   });
 
+  api.post('/projects/:id/agents/:name/resume', async (req) => {
+    const p = req.params as any;
+    return store.reliability.resumeAgent(p.id, p.name);
+  });
+  api.put('/settings/limits', async (req) => {
+    const b = z
+      .object({
+        paidApproval: z.enum(['always', 'over_limit']),
+        paidRunsPerDay: z.number().int().min(0).max(100_000),
+        paidCharsPerDay: z.number().int().min(0).max(100_000_000),
+        warnFreeMb: z.number().int().min(0).max(10_000_000),
+        criticalFreeMb: z.number().int().min(0).max(10_000_000),
+        maxProjectsMb: z.number().int().min(0).max(100_000_000),
+      })
+      .partial()
+      .parse(req.body);
+    return store.updateLimits(b);
+  });
+  api.put('/settings/backup', async (req) => {
+    const b = z.object({ enabled: z.boolean(), intervalHours: z.number().min(1).max(24 * 30), keep: z.number().int().min(1).max(365) }).partial().parse(req.body);
+    return store.updateBackupSettings(b);
+  });
+
   // ---- agent settings (per project)
   api.patch('/projects/:id/agents/:name', async (req) => {
     const p = req.params as any;
@@ -301,6 +358,7 @@ app.register(async (api) => {
         role: z.enum(['architect', 'executor']).optional(),
         responsibilities: z.string().max(10_000).nullable().optional(),
         instructions: z.string().max(20_000).optional(),
+        maxRuns: z.number().int().min(1).max(10_000).nullable().optional(),
         model: z
           .string()
           .trim()
@@ -461,6 +519,40 @@ app.register(async (api) => {
   api.get('/runner/production-tools', async () => store.tools.listTools());
   api.put('/runner/streams/:id', async (req, reply) => runnerStreams.accept((req.params as any).id, req, reply));
 
+  // Runner tokens (issued here, stored as SHA-256; the plaintext is shown once).
+  api.get('/security/runner-tokens', async () => ({ tokens: auth.listRunnerTokens(), env: auth.cfg.runnerTokenHashes.length }));
+  api.post('/security/runner-tokens', async (req) => {
+    const { name } = z.object({ name: z.string().trim().max(100).default('runner') }).parse(req.body ?? {});
+    return auth.issueRunnerToken(name);
+  });
+  api.delete('/security/runner-tokens/:id', async (req) => {
+    auth.revokeRunnerToken((req.params as any).id);
+    return { ok: true };
+  });
+
+  // ---- diagnostics, backups, storage
+  api.get('/diagnostics', async () => diagnostics(diagDeps()));
+  api.get('/diagnostics/report', async (_req, reply) =>
+    reply
+      .header('content-type', 'application/json; charset=utf-8')
+      .header('content-disposition', `attachment; filename="agent-hub-diagnostics-${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-')}.json"`)
+      .send(sanitizedReport(diagDeps())),
+  );
+  api.get('/backups', async () => ({ dir: BACKUP_DIR, backups: listBackups(BACKUP_DIR), schedule: store.getSettingsRaw().backup, lastError: backups.lastError }));
+  api.post('/backups', async (req) => {
+    const b = z.object({ passphrase: z.string().min(12, 'пароль шифрования — не короче 12 символов').max(500).optional() }).parse(req.body ?? {});
+    return backups.run('manual', b.passphrase);
+  });
+  api.get('/storage', async () => ({ ...store.reliability.storage(), projects: storageMgr.projectSizes() }));
+  api.post('/storage/cleanup/preview', async (req) => {
+    const b = z.object({ projectId: z.string().optional() }).parse(req.body ?? {});
+    return storageMgr.preview(b.projectId);
+  });
+  api.post('/storage/cleanup', async (req) => {
+    const b = z.object({ previewId: z.string(), categories: z.array(z.enum(['references', 'tool_leftovers', 'old_snapshots', 'hub_orphans'])).optional() }).parse(req.body);
+    return storageMgr.apply(b.previewId, b.categories);
+  });
+
   // Sessions (browser logins) — list / revoke.
   api.get('/auth/sessions', async (req) => auth.listSessions((req as any).principal?.sessionId));
   api.delete('/auth/sessions/:id', async (req) => {
@@ -588,8 +680,14 @@ app.register(async (api) => {
     return { ok: true };
   });
   api.post('/runner/runs/:id/finish', async (req) => {
-    const b = z.object({ status: z.enum(['ok', 'error']), requeue: z.boolean().default(false) }).parse(req.body);
-    store.finishRun((req.params as any).id, b.status, b.requeue);
+    const b = z
+      .object({
+        status: z.enum(['ok', 'error']),
+        requeue: z.boolean().default(false),
+        failure: z.object({ kind: z.enum(['cli_limit', 'cli_auth', 'network', 'disk', 'timeout', 'crash']), detail: z.string().max(1000).default(''), retryAfterSec: z.number().int().min(0).max(30 * 86400).optional() }).nullish(),
+      })
+      .parse(req.body);
+    store.finishRun((req.params as any).id, b.status, b.requeue, b.failure ?? null);
     return { ok: true };
   });
   api.post('/runner/merge-result', async (req) => {
@@ -687,6 +785,7 @@ const shutdown = async (why: string) => {
   app.log.info(`shutting down (${why})`);
   const force = setTimeout(() => process.exit(0), 8000);
   force.unref();
+  store.reliability.stop();
   await app.close().catch(() => {});
   try {
     db.close();

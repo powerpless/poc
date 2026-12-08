@@ -15,6 +15,9 @@ const LIVE = process.argv.includes('--live');
 const PORT = 9300 + Math.floor(Math.random() * 100);
 const BASE = `http://127.0.0.1:${PORT}`;
 const ADMIN = 'art-admin';
+// The runner has its own token (never the admin token).
+const RUNNER_TOKEN = `${ADMIN}-runner-token`;
+const tokenFor = (path: string) => (String(path).includes('/api/runner/') ? RUNNER_TOKEN : ADMIN);
 const dir = mkdtempSync(join(tmpdir(), 'hub-art-'));
 const WS = join(dir, 'ws');
 const HUB_LIMIT_MB = 3;
@@ -54,13 +57,13 @@ async function until<T>(fn: () => Promise<T | undefined | false>, what: string, 
 }
 
 const hub = spawn(process.execPath, ['--import', 'tsx', 'apps/hub/src/index.ts'], {
-  env: { ...process.env, HUB_PORT: String(PORT), HUB_ADMIN_TOKEN: ADMIN, HUB_DB_PATH: join(dir, 'hub.db'), HUB_ARTIFACT_MAX_MB: String(HUB_LIMIT_MB), LOG_LEVEL: 'warn' },
+  env: { ...process.env, HUB_PORT: String(PORT), HUB_ADMIN_TOKEN: ADMIN, HUB_RUNNER_TOKEN: RUNNER_TOKEN, HUB_DB_PATH: join(dir, 'hub.db'), HUB_ARTIFACT_MAX_MB: String(HUB_LIMIT_MB), LOG_LEVEL: 'warn' },
   stdio: ['ignore', 'inherit', 'inherit'],
 });
 const call = async (method: string, path: string, body?: unknown) => {
   const r = await fetch(BASE + path, {
     method,
-    headers: { authorization: `Bearer ${ADMIN}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
+    headers: { authorization: `Bearer ${tokenFor(path)}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
   return { status: r.status, json: (await r.json().catch(() => ({}))) as any };
@@ -88,7 +91,7 @@ const download = async (id: string, v: number) => {
   return { status: r.status, body: Buffer.from(await r.arrayBuffer()), headers: r.headers };
 };
 
-const runner = new Runner({ hubUrl: BASE, token: ADMIN, workspace: WS, log: LIVE ? (m) => console.log('    [runner]', m) : () => {} });
+const runner = new Runner({ hubUrl: BASE, token: RUNNER_TOKEN, workspace: WS, log: LIVE ? (m) => console.log('    [runner]', m) : () => {} });
 try {
   await until(() => fetch(`${BASE}/api/health`).then((r) => r.ok), 'hub');
   const events: HubEvent[] = [];
@@ -178,7 +181,7 @@ try {
 
   const bad = await fetch(`${BASE}/api/runner/blobs/${project.id}/${'0'.repeat(64)}`, {
     method: 'PUT',
-    headers: { authorization: `Bearer ${ADMIN}`, 'content-type': 'application/octet-stream' },
+    headers: { authorization: `Bearer ${RUNNER_TOKEN}`, 'content-type': 'application/octet-stream' },
     body: 'tampered',
   });
   assert(bad.status === 422, 'hub rejects a blob whose content does not match its sha256');

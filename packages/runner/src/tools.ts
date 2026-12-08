@@ -17,6 +17,8 @@ export interface ToolHost {
   log(msg: string): void;
   /** Values that must never appear in logs sent to the hub. */
   secrets(): string[];
+  /** Critical disk space / project quota → reason (tools wait in the queue), else null. */
+  diskProblem?(): Promise<string | null>;
 }
 
 interface Running {
@@ -186,8 +188,8 @@ export class ToolRunner {
         this.running.set(id, r);
         void this.execute(r).finally(() => {
           this.running.delete(id);
-          this.known.delete(id);
-          void this.schedule();
+          if (!this.queue.includes(id)) this.known.delete(id);
+          if (!this.diskNoted.has(id)) void this.schedule();
         });
       }
     } finally {
@@ -196,8 +198,23 @@ export class ToolRunner {
   }
 
   // ------------------------------------------------------------- execution
+  private diskNoted = new Set<string>();
+
   private async execute(r: Running) {
     const e = r.exec;
+    // Not enough disk space: keep the execution queued (no failure), re-check in 30 s.
+    const disk = this.host.diskProblem ? await this.host.diskProblem().catch(() => null) : null;
+    if (disk) {
+      if (!this.diskNoted.has(e.id)) {
+        this.diskNoted.add(e.id);
+        await this.host.api('POST', `/api/runner/tool-executions/${e.id}/log`, { chunk: `⏸ ожидание: ${disk}` }).catch(() => {});
+      }
+      this.queue.unshift(e.id);
+      this.known.set(e.id, e);
+      setTimeout(() => void this.schedule(), Number(process.env.RUNNER_DISK_RECHECK_MS ?? 30_000));
+      return;
+    }
+    this.diskNoted.delete(e.id);
     try {
       r.exec = await this.host.api<ToolExecution>('POST', `/api/runner/tool-executions/${e.id}/start`);
     } catch (err) {
@@ -323,6 +340,7 @@ export class ToolRunner {
     let result = '';
     let stderrTail = '';
     const duration = typeof values.__duration === 'number' ? values.__duration : null;
+    let notFound = false;
     const code: number | null = await new Promise((done) => {
       let child: ChildProcess;
       try {
@@ -360,6 +378,10 @@ export class ToolRunner {
       });
       child.on('error', (err) => {
         logger.line(`не удалось запустить ${tool.command}: ${err.message}`);
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          notFound = true;
+          void this.checkAvailability().catch(() => {}); // mark the tool unavailable right away
+        }
       });
       child.on('close', (c) => {
         clearTimeout(timer);
@@ -371,6 +393,7 @@ export class ToolRunner {
 
     if (r.stopReason === 'timeout') return { status: 'FAILED', exitCode: code, error: `превышен таймаут (${tool.timeoutSec} с)`, outputs: [], result: this.redact(result) };
     if (r.stopReason) return { status: 'CANCELLED', exitCode: code, outputs: [] };
+    if (notFound) return { status: 'FAILED', exitCode: code, error: `инструмент недоступен: исполняемый файл "${tool.command}" не найден на runner’е`, outputs: [] };
     if (code !== 0) {
       const last = stderrTail.trim().split('\n').slice(-3).join(' | ');
       return { status: 'FAILED', exitCode: code, error: this.redact(`код завершения ${code}${last ? `: ${last}` : ''}`), outputs: [], result: this.redact(result) };

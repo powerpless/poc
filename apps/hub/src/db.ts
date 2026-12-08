@@ -351,4 +351,16 @@ function migrate(db: DatabaseSync) {
   add('tasks', 'stage_attempt', 'INTEGER');
   add('tasks', 'request_id', 'TEXT');
   add('approvals', 'tool_execution_id', 'TEXT');
+  // Reliability: per-agent limits / pauses, technical retries, task duration, failure details.
+  add('agents', 'max_runs', 'INTEGER');
+  add('agents', 'run_count', 'INTEGER NOT NULL DEFAULT 0');
+  add('agents', 'fail_count', 'INTEGER NOT NULL DEFAULT 0');
+  add('agents', 'paused_reason', "TEXT NOT NULL DEFAULT ''");
+  add('agents', 'pause_kind', "TEXT NOT NULL DEFAULT ''");
+  add('agents', 'paused_until', 'TEXT');
+  add('agents', 'retry_at', 'TEXT');
+  add('projects', 'max_tech_retries', 'INTEGER NOT NULL DEFAULT 3');
+  add('projects', 'max_task_minutes', 'INTEGER NOT NULL DEFAULT 0');
+  add('tasks', 'started_at', 'TEXT');
+  add('runs', 'failure', 'TEXT');
 }

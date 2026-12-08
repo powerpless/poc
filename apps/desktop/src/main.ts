@@ -9,7 +9,7 @@ import { Runner } from '@agent-hub/runner';
 interface Config {
   hubUrl: string;
   token: string;
-  /** HUB_RUNNER_TOKEN of the hub (empty = legacy: the admin token). */
+  /** The runner's own token (issued by the hub: Settings → Runner tokens, or npm run runner:token). */
   runnerToken: string;
   workspace: string;
   runnerEnabled: boolean;
@@ -43,11 +43,11 @@ const runnerLog: string[] = [];
 function startRunner(c: Config) {
   runner?.stop();
   runner = null;
-  if (!c.runnerEnabled || !c.token) return;
+  if (!c.runnerEnabled || !c.runnerToken) return;
   mkdirSync(c.workspace, { recursive: true });
   runner = new Runner({
     hubUrl: c.hubUrl,
-    token: c.runnerToken || c.token,
+    token: c.runnerToken,
     workspace: c.workspace,
     log: (m) => {
       const line = `${new Date().toLocaleTimeString()} ${m}`;

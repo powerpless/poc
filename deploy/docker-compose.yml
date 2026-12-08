@@ -1,7 +1,7 @@
 # Usage (on the VPS):
-#   cp .env.example .env   # set DOMAIN, HUB_ADMIN_TOKEN and HUB_RUNNER_TOKEN
+#   cp .env.example .env   # set DOMAIN, HUB_ADMIN_TOKEN and HUB_RUNNER_TOKEN_SHA256 (hash of the runner's RUNNER_TOKEN)
 # The runner runs on your workstation and connects over the internet (HUB_REMOTE_RUNNER=1):
-#   HUB_URL=https://<DOMAIN> HUB_TOKEN=<HUB_RUNNER_TOKEN> RUNNER_MCP_URL=https://<DOMAIN> npm run runner
+#   HUB_URL=https://<DOMAIN> RUNNER_TOKEN=<runner token> RUNNER_MCP_URL=https://<DOMAIN> npm run runner
 #   docker compose -f deploy/docker-compose.yml --env-file .env up -d --build
 services:
   hub:
@@ -9,7 +9,7 @@ services:
     restart: unless-stopped
     environment:
       HUB_ADMIN_TOKEN: ${HUB_ADMIN_TOKEN:?set HUB_ADMIN_TOKEN}
-      HUB_RUNNER_TOKEN: ${HUB_RUNNER_TOKEN:?set HUB_RUNNER_TOKEN}
+      HUB_RUNNER_TOKEN_SHA256: ${HUB_RUNNER_TOKEN_SHA256:?set HUB_RUNNER_TOKEN_SHA256}
       # Hub and runner on different machines: runner endpoints and MCP must be reachable from outside.
       HUB_REMOTE_RUNNER: "1"
       HUB_PUBLIC_URL: https://${DOMAIN}

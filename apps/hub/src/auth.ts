@@ -18,8 +18,10 @@ export type Principal = { role: 'admin'; via: 'session' | 'bearer' | 'cf-access'
 
 export interface AuthConfig {
   adminToken: string;
-  /** Equal to adminToken in legacy mode (HUB_RUNNER_TOKEN not set). */
-  runnerToken: string;
+  /** SHA-256 of runner tokens from the environment (HUB_RUNNER_TOKEN / HUB_RUNNER_TOKEN_SHA256). */
+  runnerTokenHashes: string[];
+  /** Configuration problems found at startup (shown in diagnostics). */
+  problems: string[];
   remoteRunner: boolean;
   sessionDays: number;
   publicUrl: string;
@@ -29,11 +31,17 @@ export interface AuthConfig {
 
 export function loadAuthConfig(env = process.env): AuthConfig {
   const adminToken = env.HUB_ADMIN_TOKEN ?? '';
-  const runnerToken = env.HUB_RUNNER_TOKEN || adminToken;
+  const problems: string[] = [];
+  const runnerTokenHashes: string[] = (env.HUB_RUNNER_TOKEN_SHA256 ?? '').split(',').map((s) => s.trim().toLowerCase()).filter((s) => /^[a-f0-9]{64}$/.test(s));
+  if (env.HUB_RUNNER_TOKEN) {
+    if (env.HUB_RUNNER_TOKEN === adminToken) problems.push('HUB_RUNNER_TOKEN equals HUB_ADMIN_TOKEN — ignored. Issue a separate runner token: npm run runner:token');
+    else runnerTokenHashes.push(createHash('sha256').update(env.HUB_RUNNER_TOKEN).digest('hex'));
+  }
   const team = (env.CF_ACCESS_TEAM_DOMAIN ?? '').replace(/^https?:\/\//, '').replace(/\/$/, '');
   return {
     adminToken,
-    runnerToken,
+    runnerTokenHashes,
+    problems,
     remoteRunner: env.HUB_REMOTE_RUNNER === '1',
     sessionDays: Math.max(1, Number(env.HUB_SESSION_DAYS ?? 30)),
     publicUrl: env.HUB_PUBLIC_URL ?? '',
@@ -183,12 +191,52 @@ export class Auth {
       ip TEXT NOT NULL DEFAULT '',
       user_agent TEXT NOT NULL DEFAULT ''
     )`);
+    db.exec(`CREATE TABLE IF NOT EXISTS runner_tokens (
+      id TEXT PRIMARY KEY,
+      name TEXT NOT NULL,
+      token_hash TEXT NOT NULL UNIQUE,
+      created_at TEXT NOT NULL,
+      last_used_at TEXT,
+      revoked_at TEXT
+    )`);
     db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(new Date().toISOString());
     this.cf = cfg.cf ? new CfAccessVerifier(cfg.cf) : null;
   }
 
-  get legacyRunnerToken() {
-    return this.cfg.runnerToken === this.cfg.adminToken;
+  /** Runner credentials: tokens issued by the hub (hash in SQLite) or from the environment. Never the admin token. */
+  runnerCredentialsConfigured() {
+    return this.cfg.runnerTokenHashes.length > 0 || !!this.db.prepare('SELECT 1 FROM runner_tokens WHERE revoked_at IS NULL LIMIT 1').get();
+  }
+
+  issueRunnerToken(name: string): { id: string; token: string } {
+    const token = 'rnr_' + randomBytes(32).toString('base64url');
+    const id = randomBytes(6).toString('hex');
+    this.db.prepare('INSERT INTO runner_tokens (id, name, token_hash, created_at) VALUES (?, ?, ?, ?)').run(id, name.slice(0, 100) || 'runner', hash(token), new Date().toISOString());
+    return { id, token };
+  }
+
+  listRunnerTokens() {
+    return (this.db.prepare('SELECT id, name, created_at, last_used_at, revoked_at FROM runner_tokens ORDER BY created_at DESC').all() as any[]).map((r) => ({
+      id: r.id,
+      name: r.name,
+      createdAt: r.created_at,
+      lastUsedAt: r.last_used_at ?? null,
+      revokedAt: r.revoked_at ?? null,
+    }));
+  }
+
+  revokeRunnerToken(id: string) {
+    this.db.prepare('UPDATE runner_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(new Date().toISOString(), id);
+  }
+
+  private runnerTokenOk(token: string): boolean {
+    if (!token || safeEq(token, this.cfg.adminToken)) return false; // the admin token is never a runner credential
+    const h = hash(token);
+    if (this.cfg.runnerTokenHashes.some((x) => safeEq(x, h))) return true;
+    const row = this.db.prepare('SELECT id, last_used_at FROM runner_tokens WHERE token_hash = ? AND revoked_at IS NULL').get(h) as any;
+    if (!row) return false;
+    if (!row.last_used_at || Date.now() - Date.parse(row.last_used_at) > 60_000) this.db.prepare('UPDATE runner_tokens SET last_used_at = ? WHERE id = ?').run(new Date().toISOString(), row.id);
+    return true;
   }
 
   /** https? (direct TLS, or a trusted proxy's X-Forwarded-Proto). */
@@ -318,7 +366,7 @@ export class Auth {
 
   runner(req: FastifyRequest): boolean {
     if (!this.cfg.remoteRunner && !isLocalRequest(req as any)) return false;
-    return safeEq(headerToken(req), this.cfg.runnerToken);
+    return this.runnerTokenOk(headerToken(req));
   }
 
   /** Cookie-authenticated state changes need the custom header (cross-site forms/fetch cannot send it). */

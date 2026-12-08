@@ -428,3 +428,24 @@ textarea.mono { font-family: ui-monospace, Consolas, monospace; font-size: 12px;
 .meter span.hot { background: var(--danger); }
 .session-row { display: flex; gap: 8px; justify-content: space-between; align-items: center; flex-wrap: wrap; border-top: 1px solid var(--border); padding-top: 6px; }
 .runner-only { background: var(--warn-bg); color: var(--warn-text); }
+
+/* reliability & diagnostics */
+.agent-pause { flex-basis: 100%; }
+.diagnostics h3 { margin: 0 0 6px; font-size: 14px; }
+.diagnostics section.card { display: grid; gap: 6px; margin-bottom: 8px; }
+.diag-summary.ok { border-color: var(--ok); }
+.diag-summary.bad { border-color: var(--danger); }
+.diag-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 8px; margin: 8px 0; }
+.kv { display: grid; grid-template-columns: max-content 1fr; gap: 3px 10px; margin: 0; }
+.kv dt { color: var(--muted); }
+.kv dd { margin: 0; overflow-wrap: anywhere; }
+.paused-row { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+.storage-level { font-size: 12px; padding: 1px 6px; border-radius: 99px; background: var(--system); }
+.storage-level.warn { color: var(--warn-text); }
+.storage-level.critical { color: var(--danger); }
+.storage-table { border-collapse: collapse; width: 100%; }
+.storage-table th, .storage-table td { border-bottom: 1px solid var(--border); padding: 3px 6px; text-align: left; }
+.cleanup { display: grid; gap: 4px; border-top: 1px dashed var(--border); padding-top: 6px; }
+.backups { margin: 0; padding-left: 18px; }
+.reliability-settings { display: grid; gap: 8px; }
+a.button { display: inline-block; padding: 4px 10px; border: 1px solid var(--border); border-radius: 6px; text-decoration: none; color: inherit; }

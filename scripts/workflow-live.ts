@@ -10,6 +10,9 @@ import { Runner } from '../packages/runner/src/runner.ts';
 const PORT = 9900 + Math.floor(Math.random() * 90);
 const BASE = `http://127.0.0.1:${PORT}`;
 const ADMIN = 'wf-live';
+// The runner has its own token (never the admin token).
+const RUNNER_TOKEN = `${ADMIN}-runner-token`;
+const tokenFor = (path: string) => (String(path).includes('/api/runner/') ? RUNNER_TOKEN : ADMIN);
 const dir = mkdtempSync(join(tmpdir(), 'hub-wf-live-'));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const assert = (c: unknown, m: string) => {
@@ -17,11 +20,11 @@ const assert = (c: unknown, m: string) => {
   console.log('  ✓', m);
 };
 const hub = spawn(process.execPath, ['--import', 'tsx', 'apps/hub/src/index.ts'], {
-  env: { ...process.env, HUB_PORT: String(PORT), HUB_ADMIN_TOKEN: ADMIN, HUB_DB_PATH: join(dir, 'hub.db'), LOG_LEVEL: 'warn' },
+  env: { ...process.env, HUB_PORT: String(PORT), HUB_ADMIN_TOKEN: ADMIN, HUB_RUNNER_TOKEN: RUNNER_TOKEN, HUB_DB_PATH: join(dir, 'hub.db'), LOG_LEVEL: 'warn' },
   stdio: ['ignore', 'inherit', 'inherit'],
 });
 const api = async (method: string, path: string, body?: unknown) => {
-  const r = await fetch(BASE + path, { method, headers: { authorization: `Bearer ${ADMIN}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
+  const r = await fetch(BASE + path, { method, headers: { authorization: `Bearer ${tokenFor(path)}`, ...(body !== undefined ? { 'content-type': 'application/json' } : {}) }, body: body !== undefined ? JSON.stringify(body) : undefined });
   const j: any = await r.json();
   if (!r.ok) throw new Error(`${method} ${path} → ${r.status} ${JSON.stringify(j)}`);
   return j;
@@ -35,7 +38,7 @@ async function waitStage(pid: string, key: string, statuses: string[], minutes =
   }
   throw new Error(`timeout: ${key} ${statuses}`);
 }
-const runner = new Runner({ hubUrl: BASE, token: ADMIN, workspace: join(dir, 'ws'), log: (m) => console.log('    [runner]', m) });
+const runner = new Runner({ hubUrl: BASE, token: RUNNER_TOKEN, workspace: join(dir, 'ws'), log: (m) => console.log('    [runner]', m) });
 try {
   for (let i = 0; i < 60 && !(await fetch(`${BASE}/api/health`).then((r) => r.ok).catch(() => false)); i++) await sleep(300);
   await runner.start();

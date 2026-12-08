@@ -82,6 +82,8 @@ export function registerToolRoutes(api: FastifyInstance, store: Store) {
     return { ...tools.getExecution(id), log: tools.getLog(id) };
   });
   api.post('/tool-executions/:id/cancel', async (req) => tools.cancel((req.params as any).id, HUMAN));
+  /** Run a FAILED / INTERRUPTED / CANCELLED execution again (e.g. after an interrupted render). */
+  api.post('/tool-executions/:id/retry', async (req) => tools.retry((req.params as any).id));
   api.post('/projects/:id/tool-executions', async (req) => {
     const b = z
       .object({ toolId: z.string(), params: z.record(z.string(), z.unknown()).default({}), taskId: z.string().nullish(), registerOutputs: z.boolean().optional(), rerun: z.boolean().optional() })

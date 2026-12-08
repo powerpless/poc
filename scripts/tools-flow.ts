@@ -11,6 +11,9 @@ import { expandArgs, validateParams } from '../apps/hub/src/tools.ts';
 const PORT = 9500 + Math.floor(Math.random() * 100);
 const BASE = `http://127.0.0.1:${PORT}`;
 const ADMIN = 'tools-admin-token-xyz';
+// The runner has its own token (never the admin token).
+const RUNNER_TOKEN = `${ADMIN}-runner-token`;
+const tokenFor = (path: string) => (String(path).includes('/api/runner/') ? RUNNER_TOKEN : ADMIN);
 const dir = mkdtempSync(join(tmpdir(), 'hub-tools-'));
 const LOG = join(dir, 'mock.log');
 process.env.MOCK_LOG = LOG;
@@ -30,7 +33,7 @@ async function until<T>(fn: () => Promise<T | undefined | false>, what: string, 
   }
   throw new Error('timeout waiting for ' + what);
 }
-const call = async (method: string, path: string, body?: unknown, token = ADMIN) => {
+const call = async (method: string, path: string, body?: unknown, token = tokenFor(path)) => {
   const r = await fetch(BASE + path, {
     method,
     headers: { ...(token ? { authorization: `Bearer ${token}` } : {}), ...(body !== undefined ? { 'content-type': 'application/json' } : {}) },
@@ -74,12 +77,12 @@ const mockLog = () => (existsSync(LOG) ? readFileSync(LOG, 'utf8').trim().split(
 let hub: ChildProcess;
 const startHub = async () => {
   hub = spawn(process.execPath, ['--import', 'tsx', 'apps/hub/src/index.ts'], {
-    env: { ...process.env, HUB_PORT: String(PORT), HUB_ADMIN_TOKEN: ADMIN, HUB_DB_PATH: join(dir, 'hub.db'), LOG_LEVEL: 'warn' },
+    env: { ...process.env, HUB_PORT: String(PORT), HUB_ADMIN_TOKEN: ADMIN, HUB_RUNNER_TOKEN: RUNNER_TOKEN, HUB_DB_PATH: join(dir, 'hub.db'), LOG_LEVEL: 'warn' },
     stdio: ['ignore', 'inherit', 'inherit'],
   });
   await until(() => fetch(`${BASE}/api/health`).then((r) => r.ok), 'hub');
 };
-const mkRunner = () => new Runner({ hubUrl: BASE, token: ADMIN, workspace: join(dir, 'ws'), log: () => {}, agentCommand: { command: process.execPath, args: [resolve('scripts/mock-agent.mjs')] } });
+const mkRunner = () => new Runner({ hubUrl: BASE, token: RUNNER_TOKEN, workspace: join(dir, 'ws'), log: () => {}, agentCommand: { command: process.execPath, args: [resolve('scripts/mock-agent.mjs')] } });
 let runner = mkRunner();
 
 const mockDef = (id: string, extra: Record<string, unknown> = {}) => ({
@@ -263,12 +266,12 @@ try {
   await api('PUT', '/api/settings/elevenlabs', { apiKey: 'sk_secret_value_123456', enabled: false });
   const ee = await waitExec(txId((await tool(EXE, 'run_production_tool', { tool_id: 'mock', params: { mode: 'env', output: 'out/env.txt' } })).text), ['COMPLETED']);
   const envOut = readFileSync(join(wd, 'out', 'env.txt'), 'utf8');
-  assert(!envOut.includes(ADMIN) && !envOut.includes('sk_secret_value_123456') && !envOut.includes('HUB_ADMIN_TOKEN'), 'tool processes get a minimal environment (no hub token, no keys)');
+  assert(!envOut.includes(ADMIN) && !envOut.includes(RUNNER_TOKEN) && !envOut.includes('sk_secret_value_123456') && !envOut.includes('HUB_ADMIN_TOKEN'), 'tool processes get a minimal environment (no hub token, no keys)');
   await sleep(1500); // runner refreshes its secret list on settings.updated
   const er = await waitExec(txId((await tool(EXE, 'run_production_tool', { tool_id: 'mock', params: { mode: 'ok', output: 'out/s.txt', text: 'x' } })).text), ['COMPLETED']);
-  const leak = await waitExec(txId((await tool(EXE, 'run_production_tool', { tool_id: 'mock', params: { mode: 'echo', output: 'out/leak.json', text: `key=sk_secret_value_123456 token=${ADMIN}` } })).text), ['COMPLETED']);
+  const leak = await waitExec(txId((await tool(EXE, 'run_production_tool', { tool_id: 'mock', params: { mode: 'echo', output: 'out/leak.json', text: `key=sk_secret_value_123456 token=${RUNNER_TOKEN}` } })).text), ['COMPLETED']);
   const leakLog = (await exec(leak.id)).log;
-  assert(er && !leakLog.includes('sk_secret_value_123456') && !leakLog.includes(ADMIN) && leakLog.includes('***'), 'secrets are masked in logs sent to the hub');
+  assert(er && !leakLog.includes('sk_secret_value_123456') && !leakLog.includes(RUNNER_TOKEN) && leakLog.includes('***'), 'secrets are masked in logs sent to the hub');
   // (the params line echoes what the agent itself sent; everything produced by the runner must be masked)
   const mcpText =
     (await tool(EXE, 'get_tool_execution', { execution_id: leak.id })).text.split('\n').filter((l) => !l.startsWith('params:')).join('\n') +
@@ -282,8 +285,9 @@ try {
   const { project: M } = await api('POST', '/api/projects', { name: 'Manual', kind: 'production', autonomy: 'manual', goal: '[noop] m' });
   await until(async () => (await state(M.id)).project.repoPath, 'workdir M');
   const MEXE = (await api('GET', `/api/runner/projects/${M.id}/agents`)).find((a: any) => a.role === 'executor').token;
+  await api('PUT', '/api/settings/limits', { paidApproval: 'always' });
   const pr = await tool(MEXE, 'run_production_tool', { tool_id: 'mock_paid', params: { mode: 'ok', output: 'out/paid.txt' } });
-  assert(pr.text.includes('waiting for the user'), 'paid tool in manual mode → waits for permission');
+  assert(pr.text.includes('waiting for the user'), 'policy "always": a paid run waits for permission');
   await sleep(1500);
   let pe = await exec(txId(pr.text));
   const ap = (await state(M.id)).approvals.find((a: any) => a.kind === 'tool' && a.status === 'pending');
@@ -295,6 +299,16 @@ try {
   const ap2 = (await state(M.id)).approvals.find((a: any) => a.kind === 'tool' && a.status === 'pending');
   await api('POST', `/api/approvals/${ap2.id}`, { decision: 'rejected', response: 'дорого' });
   assert((await exec(txId(pr2.text))).status === 'CANCELLED', 'rejected → CANCELLED');
+  // Daily limit, independent of the autonomy mode (project P runs in "auto").
+  await api('PUT', '/api/settings/limits', { paidApproval: 'over_limit', paidRunsPerDay: 2 });
+  const p3 = await tool(EXE, 'run_production_tool', { tool_id: 'mock_paid', params: { mode: 'ok', output: 'out/paid3.txt' } });
+  assert(/Queued tx_/.test(p3.text) && !p3.text.includes('waiting'), 'policy "over_limit": within the daily limit a paid run starts without approval');
+  await waitExec(txId(p3.text), ['COMPLETED']);
+  const p4 = await tool(EXE, 'run_production_tool', { tool_id: 'mock_paid', params: { mode: 'ok', output: 'out/paid4.txt' } });
+  const ap4 = (await state(P)).approvals.find((a: any) => a.kind === 'tool' && a.status === 'pending');
+  assert(p4.text.includes('waiting for the user') && ap4?.details.includes('дневной лимит'), 'daily paid limit reached → paused for approval with the reason, even in auto mode');
+  await api('POST', `/api/approvals/${ap4.id}`, { decision: 'rejected', response: 'хватит' });
+  await api('PUT', '/api/settings/limits', { paidRunsPerDay: 20 });
 
   // real ffprobe / ffmpeg
   console.log('\n  FFprobe / FFmpeg adapters');

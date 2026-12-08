@@ -39,6 +39,18 @@ export class RunnerRpc {
     return this.send(requestId, { type: 'reference.fetch', projectId: req.projectId, request: { ...req, requestId } }) as Promise<{ path: string; size: number }>;
   }
 
+  /** Storage: sizes of candidate files (only those that exist) in a project's directory. */
+  storageScan(projectId: string, paths: string[], dirs: string[]): Promise<{ files: { path: string; bytes: number }[]; dirs: { path: string; bytes: number }[] }> {
+    const requestId = randomUUID();
+    return this.send(requestId, { type: 'storage.scan', projectId, request: { requestId, projectId, paths, dirs } }) as Promise<any>;
+  }
+
+  /** Storage: delete exactly these paths (re-validated on the runner). */
+  storageDelete(projectId: string, paths: string[]): Promise<{ deleted: number; bytes: number; skipped: string[] }> {
+    const requestId = randomUUID();
+    return this.send(requestId, { type: 'storage.delete', projectId, request: { requestId, projectId, paths, dirs: [] } }) as Promise<any>;
+  }
+
   settle(requestId: string, r: Settled) {
     const p = this.pending.get(requestId);
     if (!p) return;

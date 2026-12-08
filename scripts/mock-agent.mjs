@@ -54,6 +54,29 @@ function parseTasks(text) {
 const ctx = (await tool('get_context')).text;
 const scenario = ctx.match(/\[scenario:([\w-]+)\]/)?.[1] ?? 'fix-once';
 if (ctx.includes('[noop]')) process.exit(0); // tests drive the agents' tools directly
+
+// Failure simulation: "[exec-fail:<kind>:<n>]" / "[arch-fail:<kind>:<n>]" — the first n turns of that role fail
+// with the output the official CLIs print in that situation.
+{
+  const m = ctx.match(new RegExp(`\\[${ROLE === 'architect' ? 'arch' : 'exec'}-fail:([\\w-]+):(\\d+)\\]`));
+  if (m) {
+    const stateFile = `${process.env.MOCK_LOG ?? join(cwd, 'mock')}.fail-${process.env.AGENT_HUB_PROJECT_ID}-${ROLE}.json`;
+    const n = existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')).n : 0;
+    if (n < Number(m[2])) {
+      writeFileSync(stateFile, JSON.stringify({ n: n + 1 }));
+      const OUT = {
+        crash: 'panic: thread main panicked at unexpected state',
+        limit: "Error: You've hit your usage limit. Try again in 2 seconds.",
+        'limit-noreset': 'Error: usage limit reached for this billing period',
+        auth: 'Error: Not logged in · Please run /login',
+        network: 'Error: fetch failed (getaddrinfo ENOTFOUND api.example.com)',
+      };
+      if (m[1] === 'hang') await new Promise((r) => setTimeout(r, 600_000));
+      console.error(OUT[m[1]] ?? 'fatal error');
+      process.exit(1);
+    }
+  }
+}
 await tool('read_inbox');
 const tasks = parseTasks((await tool('list_tasks')).text);
 const wfText = (await tool('get_workflow')).text;
@@ -173,7 +196,22 @@ if (ROLE === 'architect' && WORKFLOW) {
       if (!outs.length) outs.push({ type: 'TEXT', rel: `docs/${t.id}.md` });
     } else outs.push({ type: 'TEXT', rel: 'docs/slogan.md' });
     const rel = outs[0].rel;
-    for (const o of outs) {
+    // "[tool:<id>]": on the workflow stage "render" the outputs are produced by a production tool (async) —
+    // queue it and end the turn; the hub wakes us when it has finished, then the result is submitted.
+    const renderTool = ctx.match(/\[tool:([\w-]+)\]/)?.[1];
+    const stageKey = WORKFLOW && renderTool ? parseWorkflow((await tool('get_workflow')).text).stage?.key : null;
+    const viaTool = !!renderTool && stageKey === 'render';
+    if (viaTool) {
+      const missing = outs.filter((o) => !existsSync(join(cwd, ...o.rel.split('/'))));
+      if (missing.length) {
+        for (const o of missing) {
+          const r = await tool('run_production_tool', { tool_id: renderTool, params: { mode: 'sleep', seconds: 2, output: o.rel }, task_id: t.id });
+          act(`run_production_tool ${o.rel}: ${r.isError ? 'ERROR ' : ''}${r.text}`);
+        }
+        continue;
+      }
+    }
+    for (const o of viaTool ? [] : outs) {
       const file = join(cwd, ...o.rel.split('/'));
       mkdirSync(dirname(file), { recursive: true });
       writeFileSync(file, fixes === 0 ? `Слоган v1\nБодрое утро\n${WORKFLOW ? t.id : ''}\n` : `Слоган v${fixes + 1}\nБодрое утро с кофе\n${WORKFLOW ? t.id : ''}\n`);

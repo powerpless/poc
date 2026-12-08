@@ -30,7 +30,13 @@
     "test:remote": "tsx scripts/remote-flow.ts",
     "supervisor": "node scripts/supervisor.mjs run",
     "supervisor:stop": "node scripts/supervisor.mjs stop",
-    "status": "node scripts/supervisor.mjs status"
+    "status": "node scripts/supervisor.mjs status",
+    "runner:token": "node scripts/runner-token.mjs",
+    "backup": "tsx --env-file-if-exists=.env scripts/backup.ts",
+    "restore": "tsx --env-file-if-exists=.env scripts/restore.ts",
+    "test:reliability": "tsx scripts/reliability-flow.ts",
+    "test:backup": "tsx scripts/backup-flow.ts",
+    "test:soak": "tsx scripts/soak-flow.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

@@ -1,10 +1,14 @@
 import { Runner } from './runner.ts';
 
 const hubUrl = process.env.HUB_URL ?? 'http://localhost:8787';
-// The runner token (HUB_RUNNER_TOKEN on the hub). Legacy setups without a separate runner token use the admin token.
-const token = process.env.HUB_TOKEN ?? process.env.HUB_RUNNER_TOKEN ?? process.env.HUB_ADMIN_TOKEN ?? '';
+// The runner's own token (issued by the hub: npm run runner:token). HUB_TOKEN is the old name.
+const token = process.env.RUNNER_TOKEN ?? process.env.HUB_TOKEN ?? '';
 if (!token) {
-  console.error('Set HUB_TOKEN (the hub runner token, HUB_RUNNER_TOKEN on the hub).');
+  console.error('Set RUNNER_TOKEN — issue one on the hub machine with: npm run runner:token');
+  process.exit(1);
+}
+if (process.env.HUB_ADMIN_TOKEN && token === process.env.HUB_ADMIN_TOKEN) {
+  console.error('RUNNER_TOKEN must not be the admin token. Issue a separate runner token: npm run runner:token');
   process.exit(1);
 }
 

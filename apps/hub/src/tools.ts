@@ -370,7 +370,9 @@ export class ToolEngine {
     if (done && !input.rerun) return { execution: done, duplicate: true };
 
     const id = `tx_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
-    const needsApproval = tool.paid && p.autonomy === 'manual';
+    // Paid operations: policy and daily limits from Settings, independent of the autonomy mode.
+    const approvalReason = tool.paid ? this.paidApprovalReason(tool, params) : '';
+    const needsApproval = !!approvalReason;
     const register = input.registerOutputs ?? true;
     this.db
       .prepare(
@@ -385,7 +387,7 @@ export class ToolEngine {
         requestedBy,
         taskId,
         `Paid operation: ${tool.name}`,
-        `${requestedBy} wants to run "${tool.name}" (paid).\nParameters:\n${Object.entries(params)
+        `${requestedBy} wants to run "${tool.name}" (paid). Approval needed: ${approvalReason}.\nParameters:\n${Object.entries(params)
           .map(([k, v]) => `- ${k}: ${String(v).slice(0, 500)}`)
           .join('\n')}`,
       );
@@ -394,6 +396,33 @@ export class ToolEngine {
       this.store.notify({ type: 'tool.dispatch', projectId, executionId: id });
     }
     return { execution: this.changed(id), duplicate: false };
+  }
+
+  /** Real usage of paid tools today (runs started or approved, ElevenLabs characters actually requested). */
+  paidUsage(): { runs: number; chars: number; since: string } {
+    const start = new Date();
+    start.setHours(0, 0, 0, 0);
+    const since = start.toISOString();
+    let runs = 0;
+    let chars = 0;
+    for (const r of this.db.prepare("SELECT tool_snapshot, params FROM tool_executions WHERE queued_at >= ? AND awaiting_approval = 0 AND status <> 'CANCELLED'").all(since) as Row[]) {
+      const t = json<ProductionTool>(r.tool_snapshot, {} as ProductionTool);
+      if (!t.paid) continue;
+      runs++;
+      if (t.adapter === 'elevenlabs_tts') chars += String(json<Record<string, unknown>>(r.params, {}).text ?? '').length;
+    }
+    return { runs, chars, since };
+  }
+
+  /** Why this paid run needs the user's approval ('' = it may run). */
+  private paidApprovalReason(tool: ProductionTool, params: ParamValues): string {
+    const lim = this.store.getSettingsRaw().limits;
+    if (lim.paidApproval === 'always') return 'политика: каждая платная операция согласуется пользователем';
+    const u = this.paidUsage();
+    if (u.runs + 1 > lim.paidRunsPerDay) return `дневной лимит платных запусков исчерпан (${u.runs} из ${lim.paidRunsPerDay})`;
+    const chars = tool.adapter === 'elevenlabs_tts' ? String(params.text ?? '').length : 0;
+    if (chars && u.chars + chars > lim.paidCharsPerDay) return `дневной лимит символов ElevenLabs: использовано ${u.chars} из ${lim.paidCharsPerDay}, запрошено ${chars}`;
+    return '';
   }
 
   /** Existing approvals: approve → dispatch, reject → cancelled. */
@@ -410,6 +439,13 @@ export class ToolEngine {
       this.changed(e.id);
       this.notifyRequester(this.getExecution(e.id));
     }
+  }
+
+  /** Same tool, params, task and requester again (interrupted render, transient failure). */
+  retry(id: string) {
+    const e = this.getExecution(id);
+    if (!['FAILED', 'INTERRUPTED', 'CANCELLED'].includes(e.status)) throw new HubError(`only failed, interrupted or cancelled executions can be retried (this one is ${e.status})`, 409);
+    return this.run(e.projectId, e.requestedBy, { toolId: e.toolId, params: e.params, taskId: e.taskId, registerOutputs: e.registerOutputs, rerun: true });
   }
 
   /** Cancel: queued → cancelled at once; running → the runner kills the process tree and reports. */

@@ -26,6 +26,7 @@ import { ArtifactLink, ArtifactViewer, ViewerProvider, type ViewerTarget } from 
 import { ProfilesView } from './Profiles.tsx';
 import { TemplateSelect, TemplatesView, WorkflowPanel } from './Workflow.tsx';
 import { ToolsView } from './Tools.tsx';
+import { DiagnosticsView } from './Diagnostics.tsx';
 
 const AUTONOMY_INFO: Record<Autonomy, string> = {
   manual: 'Каждую задачу и каждое слияние / приёмку результата одобряете вы',
@@ -99,11 +100,13 @@ function Shell({ session, onLogout, onExpired }: { session: Session; onLogout: (
     return a;
   }, []);
   const [projects, setProjects] = useState<Project[]>([]);
-  const [selected, setSelected] = useState<string | null>(() => (location.hash && !['#settings', '#profiles', '#workflows'].includes(location.hash) && !location.hash.startsWith('#tools') ? location.hash.slice(1) : null));
+  const [selected, setSelected] = useState<string | null>(() => (location.hash && !['#settings', '#profiles', '#workflows', '#diagnostics'].includes(location.hash) && !location.hash.startsWith('#tools') ? location.hash.slice(1) : null));
   const [state, setState] = useState<ProjectState | null>(null);
   const [online, setOnline] = useState(false);
-  const [view, setView] = useState<'project' | 'new' | 'settings' | 'profiles' | 'workflows' | 'tools'>(() =>
-    location.hash === '#settings'
+  const [view, setView] = useState<'project' | 'new' | 'settings' | 'profiles' | 'workflows' | 'tools' | 'diagnostics'>(() =>
+    location.hash === '#diagnostics'
+      ? 'diagnostics'
+      : location.hash === '#settings'
       ? 'settings'
       : location.hash === '#profiles'
         ? 'profiles'
@@ -143,11 +146,11 @@ function Shell({ session, onLogout, onExpired }: { session: Session; onLogout: (
     loadSettings();
   }, [loadSettings]);
   useEffect(() => {
-    if (view === 'settings' || view === 'profiles' || view === 'workflows') location.hash = view;
+    if (view === 'settings' || view === 'profiles' || view === 'workflows' || view === 'diagnostics') location.hash = view;
     if (view === 'tools' && !location.hash.startsWith('#tools')) location.hash = 'tools';
   }, [view]);
   useEffect(() => {
-    if (view !== 'settings' && view !== 'profiles' && view !== 'workflows' && view !== 'tools') location.hash = selected ?? '';
+    if (view !== 'settings' && view !== 'profiles' && view !== 'workflows' && view !== 'tools' && view !== 'diagnostics') location.hash = selected ?? '';
     setState(null);
     loadState();
   }, [selected, loadState]);
@@ -229,6 +232,9 @@ function Shell({ session, onLogout, onExpired }: { session: Session; onLogout: (
             </div>
           ))}
         </nav>
+        <button className={`ghost nav-settings ${view === 'diagnostics' ? 'active' : ''}`} onClick={() => setView('diagnostics')}>
+          🩺 Диагностика
+        </button>
         <button className={`ghost nav-settings ${view === 'tools' ? 'active' : ''}`} onClick={() => setView('tools')}>
           🛠 Инструменты
         </button>
@@ -252,7 +258,9 @@ function Shell({ session, onLogout, onExpired }: { session: Session; onLogout: (
             {error}
           </div>
         )}
-        {view === 'tools' ? (
+        {view === 'diagnostics' ? (
+          <DiagnosticsView api={api} refreshKey={toolsVersion} />
+        ) : view === 'tools' ? (
           <ToolsView api={api} refreshKey={toolsVersion} />
         ) : view === 'workflows' ? (
           <TemplatesView api={api} refreshKey={tplVersion} />
@@ -599,6 +607,32 @@ function ProjectView({
               }}
             />
           </label>
+          <label className="limit" title="Сколько раз подряд агент перезапускается после технической ошибки (падение CLI, сеть, таймаут), прежде чем будет приостановлен">
+            <span className="small muted">Повторов при сбоях</span>
+            <input
+              type="number"
+              min={0}
+              max={20}
+              value={p.maxTechRetries}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (Number.isInteger(v) && v >= 0 && v <= 20) act(() => api.patch(base, { maxTechRetries: v }));
+              }}
+            />
+          </label>
+          <label className="limit" title="Задача, которая выполняется дольше, приостанавливается до вашего решения (0 — без ограничения)">
+            <span className="small muted">Макс. минут на задачу</span>
+            <input
+              type="number"
+              min={0}
+              max={10080}
+              value={p.maxTaskMinutes}
+              onChange={(e) => {
+                const v = Number(e.target.value);
+                if (Number.isInteger(v) && v >= 0 && v <= 10080) act(() => api.patch(base, { maxTaskMinutes: v }));
+              }}
+            />
+          </label>
           <select value={p.autonomy} onChange={(e) => act(() => api.patch(base, { autonomy: e.target.value }))} title={AUTONOMY_INFO[p.autonomy]}>
             {AUTONOMY_LEVELS.map((a) => (
               <option key={a} value={a}>
@@ -657,10 +691,27 @@ function ProjectView({
                 свои инструкции
               </span>
             )}
-            <span className={`state ${a.state}`}>{a.state}</span>
-            <button className="ghost small" onClick={() => act(() => api.post(`${base}/agents/${a.name}/wake`))} disabled={p.status !== 'running'}>
-              разбудить
-            </button>
+            <span className={`state ${a.state}`}>{a.state === 'paused' ? 'приостановлен' : a.state}</span>
+            {a.maxRuns != null && (
+              <span className="small muted" title="Запусков с последнего продолжения / лимит агента">
+                {a.runCount}/{a.maxRuns}
+              </span>
+            )}
+            {a.retryAt && a.state !== 'paused' && (
+              <span className="small warn" title={`Технических ошибок подряд: ${a.failCount}`}>
+                повтор в {new Date(a.retryAt).toLocaleTimeString()}
+              </span>
+            )}
+            {a.state === 'paused' ? (
+              <button className="small primary" title={a.pausedReason} onClick={() => act(() => api.post(`${base}/agents/${a.name}/resume`))}>
+                ▶ Продолжить
+              </button>
+            ) : (
+              <button className="ghost small" onClick={() => act(() => api.post(`${base}/agents/${a.name}/wake`))} disabled={p.status !== 'running'}>
+                разбудить
+              </button>
+            )}
+            {a.state === 'paused' && <div className="agent-pause small warn">⏸ {a.pausedReason}</div>}
             <button
               className="ghost small"
               aria-expanded={editing === a.name}

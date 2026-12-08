@@ -14,6 +14,9 @@ import { DEFAULT_GIT_SETTINGS } from '../packages/shared/src/index.ts';
 const PORT = 8890 + Math.floor(Math.random() * 100);
 const BASE = `http://127.0.0.1:${PORT}`;
 const ADMIN = 'gitflow-admin';
+// The runner has its own token (never the admin token).
+const RUNNER_TOKEN = `${ADMIN}-runner-token`;
+const tokenFor = (path: string) => (String(path).includes('/api/runner/') ? RUNNER_TOKEN : ADMIN);
 const dir = mkdtempSync(join(tmpdir(), 'hub-gitflow-'));
 const g = (cwd: string, ...args: string[]) =>
   execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], { cwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
@@ -45,15 +48,15 @@ g(seed, 'push', 'origin', 'main');
 const remoteUrl = pathToFileURL(remote).href;
 
 const hub = spawn(process.execPath, ['--import', 'tsx', 'apps/hub/src/index.ts'], {
-  env: { ...process.env, HUB_PORT: String(PORT), HUB_ADMIN_TOKEN: ADMIN, HUB_DB_PATH: join(dir, 'hub.db'), LOG_LEVEL: 'warn' },
+  env: { ...process.env, HUB_PORT: String(PORT), HUB_ADMIN_TOKEN: ADMIN, HUB_RUNNER_TOKEN: RUNNER_TOKEN, HUB_DB_PATH: join(dir, 'hub.db'), LOG_LEVEL: 'warn' },
   stdio: ['ignore', 'inherit', 'inherit'],
 });
-const runner = new Runner({ hubUrl: BASE, token: ADMIN, workspace: join(dir, 'ws'), log: () => {} });
+const runner = new Runner({ hubUrl: BASE, token: RUNNER_TOKEN, workspace: join(dir, 'ws'), log: () => {} });
 
 const api = async (method: string, path: string, body?: unknown) => {
   const r = await fetch(BASE + path, {
     method,
-    headers: { authorization: `Bearer ${ADMIN}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+    headers: { authorization: `Bearer ${tokenFor(path)}`, ...(body ? { 'content-type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   const j: any = await r.json();

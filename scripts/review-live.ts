@@ -11,6 +11,9 @@ import { Runner } from '../packages/runner/src/runner.ts';
 const PORT = 9500 + Math.floor(Math.random() * 100);
 const BASE = `http://127.0.0.1:${PORT}`;
 const ADMIN = 'live-review';
+// The runner has its own token (never the admin token).
+const RUNNER_TOKEN = `${ADMIN}-runner-token`;
+const tokenFor = (path: string) => (String(path).includes('/api/runner/') ? RUNNER_TOKEN : ADMIN);
 const dir = mkdtempSync(join(tmpdir(), 'hub-review-live-'));
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const assert = (cond: unknown, msg: string) => {
@@ -18,20 +21,20 @@ const assert = (cond: unknown, msg: string) => {
   console.log('  ✓', msg);
 };
 const hub = spawn(process.execPath, ['--import', 'tsx', 'apps/hub/src/index.ts'], {
-  env: { ...process.env, HUB_PORT: String(PORT), HUB_ADMIN_TOKEN: ADMIN, HUB_DB_PATH: join(dir, 'hub.db'), LOG_LEVEL: 'warn' },
+  env: { ...process.env, HUB_PORT: String(PORT), HUB_ADMIN_TOKEN: ADMIN, HUB_RUNNER_TOKEN: RUNNER_TOKEN, HUB_DB_PATH: join(dir, 'hub.db'), LOG_LEVEL: 'warn' },
   stdio: ['ignore', 'inherit', 'inherit'],
 });
 const api = async (method: string, path: string, body?: unknown) => {
   const r = await fetch(BASE + path, {
     method,
-    headers: { authorization: `Bearer ${ADMIN}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+    headers: { authorization: `Bearer ${tokenFor(path)}`, ...(body ? { 'content-type': 'application/json' } : {}) },
     body: body ? JSON.stringify(body) : undefined,
   });
   const j: any = await r.json();
   if (!r.ok) throw new Error(`${method} ${path} → ${r.status} ${JSON.stringify(j)}`);
   return j;
 };
-const runner = new Runner({ hubUrl: BASE, token: ADMIN, workspace: join(dir, 'ws'), log: (m) => console.log('    [runner]', m) });
+const runner = new Runner({ hubUrl: BASE, token: RUNNER_TOKEN, workspace: join(dir, 'ws'), log: (m) => console.log('    [runner]', m) });
 try {
   for (let i = 0; i < 60; i++) {
     if (await fetch(`${BASE}/api/health`).then((r) => r.ok).catch(() => false)) break;
