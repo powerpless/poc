@@ -27,6 +27,7 @@ import { ProfilesView } from './Profiles.tsx';
 import { TemplateSelect, TemplatesView, WorkflowPanel } from './Workflow.tsx';
 import { ToolsView } from './Tools.tsx';
 import { DiagnosticsView } from './Diagnostics.tsx';
+import { Icon } from './Icon.tsx';
 
 const AUTONOMY_INFO: Record<Autonomy, string> = {
   manual: 'Каждую задачу и каждое слияние / приёмку результата одобряете вы',
@@ -216,40 +217,40 @@ function Shell({ session, onLogout, onExpired }: { session: Session; onLogout: (
           <span>Agent Hub</span>
           <span className={`dot ${online ? 'on' : ''}`} title={online ? 'Подключено' : 'Нет связи'} />
         </div>
-        <button className="primary" onClick={() => setCreating(true)}>
-          + Новый проект
+        <button className="primary with-icon" onClick={() => setCreating(true)}>
+          <Icon name="plus" /> Новый проект
         </button>
         <nav>
           {projects.map((p) => (
             <div key={p.id} className={`proj-row ${p.id === selected && view === 'project' ? 'active' : ''}`}>
               <button className="proj" onClick={() => (setView('project'), setSelected(p.id))}>
-                <span className={`badge ${p.status}`}>{p.status === 'running' ? '●' : '❚❚'}</span>
+                <span className={`status-dot ${p.status}`} title={p.status === 'running' ? 'Работает' : 'На паузе'} />
                 <span className="name">{p.name}</span>
               </button>
               <button className="proj-del" title="Удалить проект" aria-label={`Удалить проект ${p.name}`} onClick={() => removeProject(p)}>
-                ×
+                <Icon name="x" size={14} />
               </button>
             </div>
           ))}
         </nav>
         <button className={`ghost nav-settings ${view === 'diagnostics' ? 'active' : ''}`} onClick={() => setView('diagnostics')}>
-          🩺 Диагностика
+          <Icon name="activity" /> Диагностика
         </button>
         <button className={`ghost nav-settings ${view === 'tools' ? 'active' : ''}`} onClick={() => setView('tools')}>
-          🛠 Инструменты
+          <Icon name="wrench" /> Инструменты
         </button>
         <button className={`ghost nav-settings ${view === 'workflows' ? 'active' : ''}`} onClick={() => setView('workflows')}>
-          🔁 Workflow
+          <Icon name="workflow" /> Workflow
         </button>
         <button className={`ghost nav-settings ${view === 'profiles' ? 'active' : ''}`} onClick={() => setView('profiles')}>
-          📚 Профили
+          <Icon name="book" /> Профили
         </button>
         <button className={`ghost nav-settings ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}>
-          ⚙ Настройки
+          <Icon name="sliders" /> Настройки
           {settingsData && !settingsData.runner.online && <span className="warn-dot" title="Runner не подключён" />}
         </button>
-        <button className="ghost" onClick={onLogout} title={session.user ? `Вы вошли как ${session.user}` : undefined}>
-          Выйти
+        <button className="ghost nav-settings" onClick={onLogout} title={session.user ? `Вы вошли как ${session.user}` : undefined}>
+          <Icon name="logout" /> Выйти
         </button>
       </aside>
       <main>
@@ -307,7 +308,7 @@ function ProfileSelect({ api, value, onChange, compact }: { api: Api; value: str
       <option value="">{compact ? 'Без профиля' : '— без профиля —'}</option>
       {list.map((p) => (
         <option key={p.id} value={p.id}>
-          {compact ? `📚 ${p.name}` : `${p.name} (действующих правил: ${p.activeCount})`}
+          {compact ? p.name : `${p.name} (действующих правил: ${p.activeCount})`}
         </option>
       ))}
     </select>
@@ -317,7 +318,7 @@ function ProfileSelect({ api, value, onChange, compact }: { api: Api; value: str
     <label>
       Профиль проекта
       {select}
-      <span className="muted small">Общие инструкции, стандарты, критерии качества и база знаний. Профили создаются в разделе «📚 Профили».</span>
+      <span className="muted small">Общие инструкции, стандарты, критерии качества и база знаний. Профили создаются в разделе «Профили».</span>
     </label>
   );
 }
@@ -641,10 +642,12 @@ function ProjectView({
             ))}
           </select>
           {p.status === 'running' ? (
-            <button onClick={() => act(() => api.patch(base, { status: 'paused' }))}>❚❚ Пауза</button>
+            <button className="with-icon" onClick={() => act(() => api.patch(base, { status: 'paused' }))}>
+              <Icon name="pause" size={14} /> Пауза
+            </button>
           ) : (
-            <button className="primary" onClick={() => act(() => api.patch(base, { status: 'running' }))}>
-              ▶ Запустить
+            <button className="primary with-icon" onClick={() => act(() => api.patch(base, { status: 'running' }))}>
+              <Icon name="play" size={14} /> Запустить
             </button>
           )}
           <button
@@ -670,10 +673,10 @@ function ProjectView({
             push после слияния
           </label>
           <button className="small" onClick={() => act(() => api.post(`${base}/sync`, { push: false }))} title="git fetch + обновить базовую ветку из origin">
-            ⬇ Получить изменения
+            <Icon name="download" size={14} /> Получить изменения
           </button>
           <button className="small" onClick={() => confirm(`Отправить ветку ${p.baseBranch} в ${p.repoUrl}?`) && act(() => api.post(`${base}/sync`, { push: true }))}>
-            ⬆ Отправить (push)
+            <Icon name="upload" size={14} /> Отправить (push)
           </button>
         </div>
       )}
@@ -704,21 +707,23 @@ function ProjectView({
             )}
             {a.state === 'paused' ? (
               <button className="small primary" title={a.pausedReason} onClick={() => act(() => api.post(`${base}/agents/${a.name}/resume`))}>
-                ▶ Продолжить
+                <Icon name="play" size={12} /> Продолжить
               </button>
             ) : (
               <button className="ghost small" onClick={() => act(() => api.post(`${base}/agents/${a.name}/wake`))} disabled={p.status !== 'running'}>
                 разбудить
               </button>
             )}
-            {a.state === 'paused' && <div className="agent-pause small warn">⏸ {a.pausedReason}</div>}
+            {a.state === 'paused' && <div className="agent-pause small warn">
+                <Icon name="pause" size={12} /> {a.pausedReason}
+              </div>}
             <button
               className="ghost small"
               aria-expanded={editing === a.name}
               onClick={() => setEditing(editing === a.name ? null : a.name)}
               title="Имя, роль, обязанности, инструкции, модель"
             >
-              ⚙ настроить
+              <Icon name="sliders" size={13} /> настроить
             </button>
           </div>
         ))}
@@ -945,7 +950,7 @@ function Chat({
               <strong>{labels[m.from] ?? m.from}</strong> → {m.to ? (labels[m.to] ?? m.to) : 'все'} · {new Date(m.createdAt).toLocaleTimeString()}
               {m.taskId && <span className="tag">{m.taskId}</span>}
               <button className="msg-del" title="Удалить сообщение" aria-label="Удалить сообщение" onClick={() => onDelete(m.id)}>
-                ×
+                <Icon name="x" size={13} />
               </button>
             </div>
             <div className="body">{m.body}</div>
@@ -1148,13 +1153,13 @@ function MediaList({ media, mediaUrl, onDelete }: { media: Media[]; mediaUrl: (i
       {media.map((m) => (
         <div key={m.id} className="media-item">
           <div className="small">
-            <span>{m.kind === 'speech' ? '🔊' : '🎵'}</span> <strong>{m.path}</strong>
+            <Icon name={m.kind === 'speech' ? 'volume' : 'music'} size={14} /> <strong>{m.path}</strong>
             <span className="muted">
               {' '}
               · {m.agent} · {(m.bytes / 1024).toFixed(0)} KB{m.voice ? ` · ${m.voice}` : ''}
             </span>
             <button className="msg-del" title="Удалить" aria-label={`Удалить ${m.path}`} onClick={() => onDelete(m.id)}>
-              ×
+              <Icon name="x" size={13} />
             </button>
           </div>
           <AudioPlayer src={mediaUrl(m.id)} />

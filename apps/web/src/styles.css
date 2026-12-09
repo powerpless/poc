@@ -452,3 +452,94 @@ a.button { display: inline-block; padding: 4px 10px; border: 1px solid var(--bor
 
 .name-button { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; }
 .name-button input { min-width: 220px; }
+
+/* ---------------------------------------------------------------- polish: icons, motion, states */
+:root {
+  --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --accent-ring: color-mix(in srgb, var(--accent) 45%, transparent);
+  --shadow-sm: 0 1px 2px rgba(16, 24, 40, 0.05);
+  --shadow-md: 0 4px 16px rgba(16, 24, 40, 0.08);
+}
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme='light']) { --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.3); --shadow-md: 0 6px 20px rgba(0, 0, 0, 0.35); }
+}
+.icon { flex: 0 0 auto; vertical-align: -0.15em; }
+
+/* controls: hover / press / focus instead of the browser's orange outline */
+input, textarea, select, button { transition: background-color 0.15s var(--ease), border-color 0.15s var(--ease), box-shadow 0.15s var(--ease), color 0.15s var(--ease), transform 0.1s var(--ease); }
+button:not(:disabled):hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--border)); background-color: color-mix(in srgb, var(--accent) 6%, var(--panel)); }
+button.ghost:not(:disabled):hover { background-color: var(--accent-soft); border-color: transparent; }
+button.primary:not(:disabled):hover { background-color: color-mix(in srgb, var(--accent) 88%, #000); border-color: transparent; }
+button.danger:not(:disabled):hover { color: var(--danger); background-color: color-mix(in srgb, var(--danger) 10%, transparent); }
+button:not(:disabled):active { transform: scale(0.97); }
+:focus { outline: none; }
+:focus-visible { outline: 2px solid var(--accent-ring); outline-offset: 2px; }
+input:focus-visible, textarea:focus-visible, select:focus-visible, input:focus, textarea:focus, select:focus { outline: none; border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
+button.with-icon, .nav-settings, .with-icon { display: inline-flex; align-items: center; gap: 6px; }
+button.with-icon { justify-content: center; }
+.agent button.small, .wf-head button.small, .repo-bar button.small { display: inline-flex; align-items: center; gap: 5px; }
+
+/* icon-only buttons */
+.icon-btn { display: inline-grid; place-items: center; width: 28px; height: 28px; padding: 0; border-radius: 7px; border: 1px solid transparent; background: transparent; color: var(--muted); }
+.icon-btn:not(:disabled):hover { color: var(--text); background: var(--accent-soft); border-color: transparent; }
+.icon-btn.danger:not(:disabled):hover { color: var(--danger); background: color-mix(in srgb, var(--danger) 10%, transparent); }
+.icon-btn:disabled { opacity: 0.3; }
+.proj-del, .msg-del { display: inline-grid; place-items: center; transition: opacity 0.15s var(--ease), color 0.15s var(--ease); }
+
+/* sidebar */
+.sidebar .nav-settings { justify-content: flex-start; border-color: transparent; color: var(--muted); font-weight: 500; }
+.sidebar .nav-settings:hover { color: var(--text); }
+.sidebar .nav-settings.active { color: var(--accent); background: var(--accent-soft); border-color: transparent; }
+.sidebar .nav-settings .warn-dot { margin-left: auto; }
+.proj-row { transition: background-color 0.15s var(--ease); }
+.proj-row:hover { background: var(--bg); }
+.proj-row.active { background: var(--accent-soft); border-color: transparent; }
+.proj-row.active .proj { font-weight: 600; }
+.status-dot { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 auto; background: var(--muted); opacity: 0.5; }
+.status-dot.running { background: var(--ok); opacity: 1; box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 50%, transparent); animation: pulse 2s var(--ease) infinite; }
+.dot.on { box-shadow: 0 0 0 3px color-mix(in srgb, var(--ok) 20%, transparent); }
+
+/* live states */
+.state.running { animation: pulse-accent 1.8s var(--ease) infinite; }
+.state.queued::before { content: ''; display: inline-block; width: 6px; height: 6px; margin-right: 4px; border-radius: 50%; background: currentColor; animation: blink 1.2s ease-in-out infinite; vertical-align: 1px; }
+@keyframes pulse { 0% { box-shadow: 0 0 0 0 color-mix(in srgb, var(--ok) 55%, transparent); } 70% { box-shadow: 0 0 0 6px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+@keyframes pulse-accent { 0% { box-shadow: 0 0 0 0 var(--accent-ring); } 70% { box-shadow: 0 0 0 5px transparent; } 100% { box-shadow: 0 0 0 0 transparent; } }
+@keyframes blink { 50% { opacity: 0.3; } }
+
+/* surfaces */
+.card, .pane, .agent, .repo-bar { box-shadow: var(--shadow-sm); }
+.kb-entry, .artifact, .task, .run, .exec, .profile-item, .wf-stage { transition: border-color 0.15s var(--ease), box-shadow 0.15s var(--ease), background-color 0.15s var(--ease); }
+.kb-entry.open, .artifact.open { box-shadow: var(--shadow-md); }
+.wf-stage:not(.current):hover, .profile-item:not(.active):hover { border-color: color-mix(in srgb, var(--accent) 35%, var(--border)); }
+.artifact-head:hover .aname { color: var(--accent); }
+.artifact-head:focus-visible { outline-offset: 4px; border-radius: 6px; }
+.tpl-stage-head .atype { min-width: 24px; text-align: center; font-variant-numeric: tabular-nums; }
+
+/* things that appear: expanded editors, details, new messages, overlays */
+@keyframes rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
+@keyframes fade { from { opacity: 0; } to { opacity: 1; } }
+@keyframes pop { from { opacity: 0; transform: translateY(8px) scale(0.985); } to { opacity: 1; transform: none; } }
+.kb-entry > .form-grid, .kb-detail, .versions, .wf-detail, .exec-detail, .agent-settings, .gate, .approval, .paused-box, .name-button, .task > :not(summary), .run > :not(summary) { animation: rise 0.18s var(--ease); }
+.msg { animation: rise 0.2s var(--ease); }
+.viewer-overlay { animation: fade 0.15s ease-out; backdrop-filter: blur(2px); }
+.viewer { animation: pop 0.2s var(--ease); }
+.wf-progress div { transition: width 0.5s var(--ease); }
+.meter span { transition: width 0.4s var(--ease); }
+
+/* chip toggles (multi-select without Ctrl) */
+.chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.chip { display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px 5px 6px; border-radius: 99px; font-size: 13px; background: var(--panel); color: var(--muted); }
+.chip .chip-box { display: inline-grid; place-items: center; width: 16px; height: 16px; border-radius: 50%; border: 1.5px solid var(--border); color: var(--accent-text); transition: background-color 0.15s var(--ease), border-color 0.15s var(--ease); }
+.chip .chip-n { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.chip.on { color: var(--text); border-color: var(--accent); background: var(--accent-soft); }
+.chip.on .chip-box { background: var(--accent); border-color: var(--accent); }
+.chip.on .chip-box .icon { animation: fade 0.15s ease-out; }
+
+/* thin scrollbars */
+* { scrollbar-width: thin; scrollbar-color: color-mix(in srgb, var(--muted) 35%, transparent) transparent; }
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; }
+}
+.icon-btn.danger { color: var(--muted); }

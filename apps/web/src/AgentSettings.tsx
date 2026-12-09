@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import type { Agent, ModelOption, ProjectKind, Role } from '@agent-hub/shared';
 import { defaultResponsibilities } from '@agent-hub/shared/prompt';
 import type { Api } from './api.ts';
+import { Icon } from './Icon.tsx';
 
 const ROLE_LABEL: Record<Role, string> = { architect: 'Архитектор', executor: 'Исполнитель' };
 const PROVIDER_LABEL = { codex: 'GPT · Codex CLI', claude: 'Claude · Claude Code' } as const;
@@ -134,10 +135,10 @@ export function AgentSettings({
           <h3>
             Настройки агента «{agent.displayName || agent.name}» <span className="muted small">· {PROVIDER_LABEL[agent.provider]}</span>
           </h3>
-          <div className="muted small">Изменения применяются при следующем запуске агента. Авторизация CLI настраивается в ⚙ Настройках.</div>
+          <div className="muted small">Изменения применяются при следующем запуске агента. Авторизация CLI настраивается в разделе «Настройки».</div>
         </div>
         <button type="button" className="ghost" onClick={onClose} aria-label="Закрыть настройки агента">
-          ✕
+          <Icon name="x" />
         </button>
       </div>
 

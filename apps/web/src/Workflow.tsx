@@ -4,6 +4,7 @@ import type { Agent, Approval, Artifact, Review, StageStatus, Task, WorkflowStag
 import type { Api } from './api.ts';
 import { TYPE_LABEL } from './Artifacts.tsx';
 import { ArtifactLink } from './ArtifactViewer.tsx';
+import { Icon } from './Icon.tsx';
 
 export const STAGE_LABEL: Record<StageStatus, string> = {
   PENDING: 'Ожидает',
@@ -94,17 +95,17 @@ export function WorkflowPanel({
         <div className="actions">
           {run.status === 'PENDING' && (
             <button className="primary small" onClick={() => act(() => api.post(`${base}/start`))}>
-              ▶ Запустить workflow
+              <Icon name="play" size={12} /> Запустить workflow
             </button>
           )}
           {run.status === 'RUNNING' && (
             <button className="small" onClick={() => act(() => api.post(`${base}/pause`))}>
-              ❚❚ Пауза
+              <Icon name="pause" size={12} /> Пауза
             </button>
           )}
           {run.status === 'PAUSED' && (
             <button className="primary small" onClick={() => act(() => api.post(`${base}/resume`))}>
-              ▶ Возобновить
+              <Icon name="play" size={12} /> Возобновить
             </button>
           )}
           {!['COMPLETED', 'CANCELLED', 'FAILED'].includes(run.status) && (
@@ -124,7 +125,7 @@ export function WorkflowPanel({
         </label>
       )}
       {run.reason && <div className="warn small">Причина остановки: {run.reason}</div>}
-      {pendingGate && <div className="small">⏸ Ожидает вашего решения — см. «Нужно ваше решение» выше или откройте этап.</div>}
+      {pendingGate && <div className="small">Ожидает вашего решения — см. «Нужно ваше решение» выше или откройте этап.</div>}
       <div className="wf-stages">
         {stages.map((s) => (
           <button key={s.id} className={`wf-stage ${s.status} ${s.index === run.currentIndex ? 'current' : ''} ${open === s.id ? 'open' : ''}`} onClick={() => setOpen(open === s.id ? null : s.id)} title={`${s.name}: ${STAGE_LABEL[s.status]}`}>
@@ -401,14 +402,14 @@ function TemplateEditor({
               </span>
             </button>
             <span className="vactions">
-              <button className="small ghost" aria-label="Выше" onClick={() => move(i, -1)} disabled={i === 0}>
-                ↑
+              <button className="icon-btn" title="Выше" aria-label="Выше" onClick={() => move(i, -1)} disabled={i === 0}>
+                <Icon name="up" />
               </button>
-              <button className="small ghost" aria-label="Ниже" onClick={() => move(i, 1)} disabled={i === stages.length - 1}>
-                ↓
+              <button className="icon-btn" title="Ниже" aria-label="Ниже" onClick={() => move(i, 1)} disabled={i === stages.length - 1}>
+                <Icon name="down" />
               </button>
-              <button className="small ghost danger" aria-label="Удалить этап" onClick={() => setStages(stages.filter((_, j) => j !== i))} disabled={stages.length === 1}>
-                ×
+              <button className="icon-btn danger" title="Удалить этап" aria-label="Удалить этап" onClick={() => setStages(stages.filter((_, j) => j !== i))} disabled={stages.length === 1}>
+                <Icon name="trash" />
               </button>
             </span>
           </div>
@@ -436,16 +437,32 @@ function TemplateEditor({
                     <option value="architect">Архитектор (пишет результат сам)</option>
                   </select>
                 </label>
-                <label>
-                  Входы — результаты этапов
-                  <select multiple value={s.inputStages} onChange={(e) => set(i, { inputStages: Array.from(e.target.selectedOptions).map((o) => o.value) })} size={Math.min(4, Math.max(2, i))}>
-                    {stages.slice(0, i).map((p) => (
-                      <option key={p.key} value={p.key}>
-                        {p.name}
-                      </option>
-                    ))}
-                  </select>
-                </label>
+                <div className="field">
+                  <span className="label">Входы — результаты этапов</span>
+                  {i === 0 ? (
+                    <span className="small muted">Первый этап — входов нет.</span>
+                  ) : (
+                    <div className="chips" role="group" aria-label="Входы — результаты этапов">
+                      {stages.slice(0, i).map((p, j) => {
+                        const on = s.inputStages.includes(p.key);
+                        return (
+                          <button
+                            key={p.key}
+                            type="button"
+                            className={`chip ${on ? 'on' : ''}`}
+                            aria-pressed={on}
+                            onClick={() => set(i, { inputStages: on ? s.inputStages.filter((k) => k !== p.key) : [...s.inputStages, p.key] })}
+                          >
+                            <span className="chip-box">{on && <Icon name="check" size={12} />}</span>
+                            <span className="chip-n">{j + 1}</span>
+                            {p.name}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  )}
+                  {i > 0 && <span className="small muted">Нажмите на этап, чтобы добавить или убрать его результат из входов.</span>}
+                </div>
               </div>
               <label>
                 Инструкции

@@ -5,6 +5,7 @@ import type { Approval, Artifact, ArtifactVersion, Review, Task, WorkflowState }
 import type { Api } from './api.ts';
 import { TYPE_LABEL, fmtSize } from './Artifacts.tsx';
 import { MARKDOWN_PURIFY, diffLines, diffStats, isAllowedImageSrc, isTextKind, jsonTokens, viewKind, type ViewKind } from './viewer-utils.ts';
+import { Icon } from './Icon.tsx';
 
 // ----------------------------------------------------------------- opening
 
@@ -296,7 +297,7 @@ function Modal({ title, actions, onClose, children }: { title: ReactNode; action
           <div className="actions">
             {actions}
             <button className="small ghost" onClick={onClose} aria-label="Закрыть">
-              ✕
+              <Icon name="x" />
             </button>
           </div>
         </div>
