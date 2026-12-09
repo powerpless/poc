@@ -3,6 +3,7 @@ import { NameButton } from './NameButton.tsx';
 import { KB_CATEGORIES, KB_STATUSES, type KbCategory, type KbEntry, type KbScope, type KbStatus, type KbVersion, type Profile, type ProfileFile } from '@agent-hub/shared';
 import type { Api } from './api.ts';
 import { fmtSize } from './Artifacts.tsx';
+import { Skeleton, Toast } from './Feedback.tsx';
 
 export const KB_CATEGORY_LABEL: Record<KbCategory, string> = {
   GUIDELINE: 'Руководство',
@@ -77,11 +78,7 @@ export function ProfilesView({ api, refreshKey, onOpenProject }: { api: Api; ref
         Профиль — переиспользуемый контекст: общие инструкции, инструкции архитектора и исполнителя, стандарты, критерии качества, база знаний и референсы.
         Его можно подключить к нескольким проектам; агенты получают только действующие утверждённые правила своего профиля.
       </p>
-      {error && (
-        <div className="error banner" onClick={() => setError('')}>
-          {error}
-        </div>
-      )}
+      <Toast message={error} onClose={() => setError('')} />
       <div className="profiles-grid">
         <nav className="profile-list">
           {list.length === 0 && <div className="muted small">Профилей пока нет.</div>}
@@ -140,7 +137,7 @@ function ProfileEditor({
     }
   };
 
-  if (!d) return <div className="empty">Загрузка…</div>;
+  if (!d) return <Skeleton rows={4} />;
   const tabs = [
     ['instructions', 'Инструкции'],
     ['kb', `База знаний (${d.entries.length})`],

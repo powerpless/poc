@@ -353,12 +353,20 @@ function TemplateEditor({
   const [autoRecoverStale, setAutoRecover] = useState(template.autoRecoverStale);
   const [open, setOpen] = useState<number | null>(null);
   const set = (i: number, patch: Partial<WorkflowStageDef>) => setStages(stages.map((s, j) => (j === i ? { ...s, ...patch } : s)));
+  const [drag, setDrag] = useState<{ from: number; over: number | null } | null>(null);
+  /** Move stage `from` to position `to`; inputs may only come from earlier stages, so later ones are dropped. */
+  const reorder = (from: number, to: number) => {
+    if (from === to || to < 0 || to >= stages.length) return;
+    const next = [...stages];
+    const [moved] = next.splice(from, 1);
+    next.splice(to, 0, moved);
+    setStages(next.map((st, k) => ({ ...st, inputStages: st.inputStages.filter((key) => next.slice(0, k).some((p) => p.key === key)) })));
+    setOpen(open === from ? to : open);
+  };
   const move = (i: number, d: -1 | 1) => {
     const j = i + d;
     if (j < 0 || j >= stages.length) return;
-    const next = [...stages];
-    [next[i], next[j]] = [next[j], next[i]];
-    setStages(next);
+    reorder(i, j);
     setOpen(j);
   };
   return (
@@ -390,8 +398,38 @@ function TemplateEditor({
       </label>
       <div className="small muted">Этапы выполняются по порядку. Предметные требования (стиль, формат, платформа) задавайте в профиле проекта.</div>
       {stages.map((s, i) => (
-        <div key={i} className={`kb-entry ${open === i ? 'open' : ''}`}>
+        <div
+          key={i}
+          className={`kb-entry ${open === i ? 'open' : ''} ${drag?.from === i ? 'dragging' : ''} ${drag && drag.over === i && drag.from !== i ? (drag.from < i ? 'drop-after' : 'drop-before') : ''}`}
+          onDragOver={(e) => {
+            if (!drag) return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = 'move';
+            if (drag.over !== i) setDrag({ ...drag, over: i });
+          }}
+          onDrop={(e) => {
+            e.preventDefault();
+            if (drag) reorder(drag.from, i);
+            setDrag(null);
+          }}
+        >
           <div className="tpl-stage-head">
+            <span
+              className="drag-handle"
+              draggable
+              title="Перетащите, чтобы изменить порядок"
+              aria-hidden="true"
+              onDragStart={(e) => {
+                e.dataTransfer.effectAllowed = 'move';
+                e.dataTransfer.setData('text/plain', String(i));
+                const row = (e.currentTarget as HTMLElement).closest('.kb-entry');
+                if (row) e.dataTransfer.setDragImage(row, 24, 20);
+                setDrag({ from: i, over: null });
+              }}
+              onDragEnd={() => setDrag(null)}
+            >
+              <Icon name="grip" />
+            </span>
             <button className="artifact-head" onClick={() => setOpen(open === i ? null : i)}>
               <span className="atype">{i + 1}</span>
               <span className="aname">{s.name}</span>

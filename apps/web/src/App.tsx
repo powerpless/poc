@@ -28,6 +28,8 @@ import { TemplateSelect, TemplatesView, WorkflowPanel } from './Workflow.tsx';
 import { ToolsView } from './Tools.tsx';
 import { DiagnosticsView } from './Diagnostics.tsx';
 import { Icon } from './Icon.tsx';
+import { Skeleton, Toast } from './Feedback.tsx';
+import { useAppearance } from './theme.ts';
 
 const AUTONOMY_INFO: Record<Autonomy, string> = {
   manual: 'Каждую задачу и каждое слияние / приёмку результата одобряете вы',
@@ -54,7 +56,12 @@ export function App() {
       .then(setSession)
       .catch(() => setSession({ authenticated: false }));
   }, []);
-  if (!session) return <div className="login muted">Загрузка…</div>;
+  if (!session)
+    return (
+      <div className="login">
+        <Skeleton rows={2} />
+      </div>
+    );
   if (!session.authenticated) return <Login session={session} onLogin={() => currentSession().then(setSession)} />;
   return <Shell session={session} onLogout={() => void logout().then(() => setSession({ authenticated: false }))} onExpired={() => setSession({ authenticated: false, error: 'Сессия истекла — войдите снова' })} />;
 }
@@ -101,6 +108,24 @@ function Shell({ session, onLogout, onExpired }: { session: Session; onLogout: (
     return a;
   }, []);
   const [projects, setProjects] = useState<Project[]>([]);
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem('agent-hub.sidebar') === 'collapsed';
+    } catch {
+      return false;
+    }
+  });
+  const toggleSidebar = () => {
+    setCollapsed((c) => {
+      try {
+        localStorage.setItem('agent-hub.sidebar', c ? 'open' : 'collapsed');
+      } catch {
+        /* ignore */
+      }
+      return !c;
+    });
+  };
+  const look = useAppearance();
   const [selected, setSelected] = useState<string | null>(() => (location.hash && !['#settings', '#profiles', '#workflows', '#diagnostics'].includes(location.hash) && !location.hash.startsWith('#tools') ? location.hash.slice(1) : null));
   const [state, setState] = useState<ProjectState | null>(null);
   const [online, setOnline] = useState(false);
@@ -211,19 +236,23 @@ function Shell({ session, onLogout, onExpired }: { session: Session; onLogout: (
   };
 
   return (
-    <div className="shell">
+    <div className={`shell ${collapsed ? 'collapsed' : ''}`}>
       <aside className="sidebar">
         <div className="brand">
-          <span>Agent Hub</span>
+          <span className="brand-name">Agent Hub</span>
           <span className={`dot ${online ? 'on' : ''}`} title={online ? 'Подключено' : 'Нет связи'} />
+          <button className="icon-btn sidebar-toggle" title={collapsed ? 'Развернуть меню' : 'Свернуть меню'} aria-label={collapsed ? 'Развернуть меню' : 'Свернуть меню'} onClick={toggleSidebar}>
+            <Icon name="panel" />
+          </button>
         </div>
-        <button className="primary with-icon" onClick={() => setCreating(true)}>
-          <Icon name="plus" /> Новый проект
+        <button className="primary with-icon" onClick={() => setCreating(true)} title="Новый проект">
+          <Icon name="plus" /> <span className="lbl">Новый проект</span>
         </button>
         <nav>
           {projects.map((p) => (
             <div key={p.id} className={`proj-row ${p.id === selected && view === 'project' ? 'active' : ''}`}>
-              <button className="proj" onClick={() => (setView('project'), setSelected(p.id))}>
+              <button className="proj" title={p.name} onClick={() => (setView('project'), setSelected(p.id))}>
+                <span className="proj-avatar">{p.name.slice(0, 2)}</span>
                 <span className={`status-dot ${p.status}`} title={p.status === 'running' ? 'Работает' : 'На паузе'} />
                 <span className="name">{p.name}</span>
               </button>
@@ -233,32 +262,31 @@ function Shell({ session, onLogout, onExpired }: { session: Session; onLogout: (
             </div>
           ))}
         </nav>
-        <button className={`ghost nav-settings ${view === 'diagnostics' ? 'active' : ''}`} onClick={() => setView('diagnostics')}>
-          <Icon name="activity" /> Диагностика
+        <button className={`ghost nav-settings ${view === 'diagnostics' ? 'active' : ''}`} onClick={() => setView('diagnostics')} title="Диагностика">
+          <Icon name="activity" /> <span className="lbl">Диагностика</span>
         </button>
-        <button className={`ghost nav-settings ${view === 'tools' ? 'active' : ''}`} onClick={() => setView('tools')}>
-          <Icon name="wrench" /> Инструменты
+        <button className={`ghost nav-settings ${view === 'tools' ? 'active' : ''}`} onClick={() => setView('tools')} title="Инструменты">
+          <Icon name="wrench" /> <span className="lbl">Инструменты</span>
         </button>
-        <button className={`ghost nav-settings ${view === 'workflows' ? 'active' : ''}`} onClick={() => setView('workflows')}>
-          <Icon name="workflow" /> Workflow
+        <button className={`ghost nav-settings ${view === 'workflows' ? 'active' : ''}`} onClick={() => setView('workflows')} title="Workflow">
+          <Icon name="workflow" /> <span className="lbl">Workflow</span>
         </button>
-        <button className={`ghost nav-settings ${view === 'profiles' ? 'active' : ''}`} onClick={() => setView('profiles')}>
-          <Icon name="book" /> Профили
+        <button className={`ghost nav-settings ${view === 'profiles' ? 'active' : ''}`} onClick={() => setView('profiles')} title="Профили">
+          <Icon name="book" /> <span className="lbl">Профили</span>
         </button>
-        <button className={`ghost nav-settings ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')}>
-          <Icon name="sliders" /> Настройки
+        <button className={`ghost nav-settings ${view === 'settings' ? 'active' : ''}`} onClick={() => setView('settings')} title="Настройки">
+          <Icon name="sliders" /> <span className="lbl">Настройки</span>
           {settingsData && !settingsData.runner.online && <span className="warn-dot" title="Runner не подключён" />}
         </button>
+        <button className="ghost nav-settings" onClick={look.toggle} title={look.resolved === 'dark' ? 'Светлая тема' : 'Тёмная тема'}>
+          <Icon name={look.resolved === 'dark' ? 'sun' : 'moon'} /> <span className="lbl">{look.resolved === 'dark' ? 'Светлая тема' : 'Тёмная тема'}</span>
+        </button>
         <button className="ghost nav-settings" onClick={onLogout} title={session.user ? `Вы вошли как ${session.user}` : undefined}>
-          <Icon name="logout" /> Выйти
+          <Icon name="logout" /> <span className="lbl">Выйти</span>
         </button>
       </aside>
       <main>
-        {error && (
-          <div className="error banner" onClick={() => setError('')}>
-            {error}
-          </div>
-        )}
+        <Toast message={error} onClose={() => setError('')} />
         {view === 'diagnostics' ? (
           <DiagnosticsView api={api} refreshKey={toolsVersion} />
         ) : view === 'tools' ? (

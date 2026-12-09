@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { NameButton } from './NameButton.tsx';
 import type { Api } from './api.ts';
 import { fmtSize } from './Artifacts.tsx';
+import { Skeleton } from './Feedback.tsx';
 
 const mb = (n: number | null | undefined) => (n == null ? '—' : n >= 1024 ? `${(n / 1024).toFixed(1)} ГБ` : `${n} МБ`);
 const at = (s?: string | null) => (s ? new Date(s).toLocaleString() : '—');
@@ -22,7 +23,7 @@ export function DiagnosticsView({ api, refreshKey }: { api: Api; refreshKey: num
     const t = setInterval(load, 15_000);
     return () => clearInterval(t);
   }, [load, refreshKey]);
-  if (!d) return <div className="empty">{err || 'Загрузка диагностики…'}</div>;
+  if (!d) return err ? <div className="empty">{err}</div> : <Skeleton rows={3} cards={3} />;
   const m = d.runner.metrics;
   return (
     <div className="profiles diagnostics">

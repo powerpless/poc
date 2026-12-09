@@ -5,6 +5,9 @@ import { SessionsCard, WorkstationCard } from './Workstation.tsx';
 import { ReliabilitySettings } from './Diagnostics.tsx';
 import { ModelSelect } from './ModelSelect.tsx';
 import type { Api } from './api.ts';
+import { Icon } from './Icon.tsx';
+import { Skeleton } from './Feedback.tsx';
+import { ACCENTS, type ThemeMode, useAppearance } from './theme.ts';
 
 export interface SettingsData {
   settings: Settings;
@@ -37,11 +40,19 @@ const MODES: { id: AuthMode; label: string; hint: (p: Provider) => string }[] = 
 ];
 
 export function SettingsView({ api, data, reload }: { api: Api; data: SettingsData | null; reload: () => void }) {
-  if (!data) return <div className="empty">Загрузка настроек…</div>;
+  if (!data)
+    return (
+      <div className="settings">
+        <h2>Настройки</h2>
+        <AppearanceCard />
+        <Skeleton rows={3} cards={2} title={false} />
+      </div>
+    );
   const r = data.runner;
   return (
     <div className="settings">
       <h2>Настройки</h2>
+      <AppearanceCard />
       <div className={`card runner-card ${r.online ? 'online' : ''}`}>
         <span className={`dot ${r.online ? 'on' : ''}`} />
         <div>
@@ -583,5 +594,51 @@ function Linkify({ text }: { text: string }) {
         ),
       )}
     </>
+  );
+}
+
+/** Theme and accent colour (stored in this browser / app). */
+function AppearanceCard() {
+  const look = useAppearance();
+  const modes: { id: ThemeMode; label: string; icon: 'sun' | 'moon' | 'monitor' }[] = [
+    { id: 'light', label: 'Светлая', icon: 'sun' },
+    { id: 'dark', label: 'Тёмная', icon: 'moon' },
+    { id: 'system', label: 'Как в системе', icon: 'monitor' },
+  ];
+  return (
+    <section className="card appearance">
+      <h3>Внешний вид</h3>
+      <div className="appearance-row">
+        <span className="small muted">Тема</span>
+        <div className="segmented theme-seg" role="radiogroup" aria-label="Тема">
+          {modes.map((m) => (
+            <button key={m.id} type="button" role="radio" aria-checked={look.mode === m.id} className={look.mode === m.id ? 'active' : ''} onClick={() => look.setMode(m.id)}>
+              <Icon name={m.icon} size={15} /> {m.label}
+            </button>
+          ))}
+        </div>
+      </div>
+      <div className="appearance-row">
+        <span className="small muted">Акцентный цвет</span>
+        <div className="swatches" role="radiogroup" aria-label="Акцентный цвет">
+          {ACCENTS.map((a) => (
+            <button
+              key={a.id}
+              type="button"
+              role="radio"
+              aria-checked={look.accent === a.id}
+              title={a.label}
+              aria-label={a.label}
+              className={`swatch ${look.accent === a.id ? 'on' : ''}`}
+              style={{ ['--sw' as string]: a.swatch }}
+              onClick={() => look.setAccent(a.id)}
+            >
+              {look.accent === a.id && <Icon name="check" size={14} />}
+            </button>
+          ))}
+        </div>
+      </div>
+      <span className="small muted">Сохраняется в этом приложении / браузере. Быстрое переключение светлой и тёмной темы — внизу бокового меню.</span>
+    </section>
   );
 }
