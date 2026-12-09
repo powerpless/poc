@@ -3,7 +3,7 @@ import { NameButton } from './NameButton.tsx';
 import { KB_CATEGORIES, KB_STATUSES, type KbCategory, type KbEntry, type KbScope, type KbStatus, type KbVersion, type Profile, type ProfileFile } from '@agent-hub/shared';
 import type { Api } from './api.ts';
 import { fmtSize } from './Artifacts.tsx';
-import { Skeleton, Toast } from './Feedback.tsx';
+import { Skeleton, Toast, ask, notify } from './Feedback.tsx';
 
 export const KB_CATEGORY_LABEL: Record<KbCategory, string> = {
   GUIDELINE: 'Руководство',
@@ -56,7 +56,7 @@ export function ProfilesView({ api, refreshKey, onOpenProject }: { api: Api; ref
       const r = await api.post<{ profile: Profile; entries: number; files: number }>('/api/profiles/import', data);
       await load();
       setSelected(r.profile.id);
-      alert(`Профиль «${r.profile.name}» импортирован: записей ${r.entries}, файлов ${r.files}.`);
+      notify(`Профиль «${r.profile.name}» импортирован: записей ${r.entries}, файлов ${r.files}.`);
     } catch (e) {
       setError(`Импорт не удался: ${(e as Error).message}`);
     }
@@ -165,7 +165,7 @@ function ProfileEditor({
               : 'пока не подключён ни к одному проекту'}
           </div>
         </div>
-        <button className="ghost danger small" onClick={() => confirm(`Удалить профиль «${d.profile.name}» вместе с базой знаний и референсами? Проекты останутся, но без профиля.`) && run(() => api.del(`/api/profiles/${id}`).then(onDeleted))}>
+        <button className="ghost danger small" onClick={async () => (await ask(`Удалить профиль «${d.profile.name}» вместе с базой знаний и референсами? Проекты останутся, но без профиля.`)) && run(() => api.del(`/api/profiles/${id}`).then(onDeleted))}>
           Удалить профиль
         </button>
       </div>
@@ -555,7 +555,7 @@ function FilesTab({ api, profileId, files, entries, run }: { api: Api; profileId
               <a className="small dl" href={api.profileFileUrl(f.id, true)} download>
                 скачать
               </a>
-              <button className="ghost danger small" onClick={() => confirm(`Удалить ${f.name}?`) && run(() => api.del(`/api/profile-files/${f.id}`))}>
+              <button className="ghost danger small" onClick={async () => (await ask(`Удалить ${f.name}?`)) && run(() => api.del(`/api/profile-files/${f.id}`))}>
                 удалить
               </button>
             </span>

@@ -6,7 +6,7 @@ import { ReliabilitySettings } from './Diagnostics.tsx';
 import { ModelSelect } from './ModelSelect.tsx';
 import type { Api } from './api.ts';
 import { Icon } from './Icon.tsx';
-import { Skeleton } from './Feedback.tsx';
+import { Skeleton, ask } from './Feedback.tsx';
 import { ACCENTS, type ThemeMode, useAppearance } from './theme.ts';
 
 export interface SettingsData {
@@ -238,7 +238,7 @@ function ProviderCard({
                 По коду устройства
               </button>
             )}
-            <button type="button" className="ghost danger" disabled={!online || activity?.running} onClick={() => confirm(`Выйти из ${meta.cli} на машине runner’а?`) && command('logout')}>
+            <button type="button" className="ghost danger" disabled={!online || activity?.running} onClick={async () => (await ask(`Выйти из ${meta.cli} на машине runner’а?`)) && command('logout')}>
               Выйти
             </button>
             {provider === 'claude' && settings.hasOauthToken && (
@@ -488,7 +488,7 @@ function ElevenLabsCard({ api, el, onSaved }: { api: Api; el: ElevenLabsSettings
       {msg && <div className={msg.ok ? 'ok-text small' : 'error small'}>{msg.text}</div>}
       <div className="actions">
         {el.hasApiKey && (
-          <button type="button" className="ghost danger" onClick={() => confirm('Удалить сохранённый ключ ElevenLabs?') && save({ apiKey: '' })}>
+          <button type="button" className="ghost danger" onClick={async () => (await ask('Удалить сохранённый ключ ElevenLabs?')) && save({ apiKey: '' })}>
             Удалить ключ
           </button>
         )}
@@ -568,7 +568,7 @@ function GitCard({ api, git, onSaved }: { api: Api; git: GitSettings; onSaved: (
       {msg && <div className={msg === 'Сохранено' ? 'ok-text small' : 'error small'}>{msg}</div>}
       <div className="actions">
         {git.hasToken && (
-          <button type="button" className="ghost danger" onClick={() => confirm('Удалить сохранённый токен Git?') && save({ token: '' })}>
+          <button type="button" className="ghost danger" onClick={async () => (await ask('Удалить сохранённый токен Git?')) && save({ token: '' })}>
             Удалить токен
           </button>
         )}

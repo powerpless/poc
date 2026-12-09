@@ -28,7 +28,7 @@ import { TemplateSelect, TemplatesView, WorkflowPanel } from './Workflow.tsx';
 import { ToolsView } from './Tools.tsx';
 import { DiagnosticsView } from './Diagnostics.tsx';
 import { Icon } from './Icon.tsx';
-import { Skeleton, Toast } from './Feedback.tsx';
+import { Skeleton, Toast, ask } from './Feedback.tsx';
 import { useAppearance } from './theme.ts';
 
 const AUTONOMY_INFO: Record<Autonomy, string> = {
@@ -214,7 +214,7 @@ function Shell({ session, onLogout, onExpired }: { session: Session; onLogout: (
   }, [api, loadProjects, loadState, loadSettings]);
 
   const removeProject = async (p: Project) => {
-    if (!confirm(`Удалить проект «${p.name}» вместе с перепиской и задачами? Репозиторий на диске не трогается.`)) return;
+    if (!(await ask(`Удалить проект «${p.name}» вместе с перепиской и задачами? Репозиторий на диске не трогается.`))) return;
     setError('');
     try {
       await api.del(`/api/projects/${p.id}`);
@@ -703,7 +703,7 @@ function ProjectView({
           <button className="small" onClick={() => act(() => api.post(`${base}/sync`, { push: false }))} title="git fetch + обновить базовую ветку из origin">
             <Icon name="download" size={14} /> Получить изменения
           </button>
-          <button className="small" onClick={() => confirm(`Отправить ветку ${p.baseBranch} в ${p.repoUrl}?`) && act(() => api.post(`${base}/sync`, { push: true }))}>
+          <button className="small" onClick={async () => (await ask(`Отправить ветку ${p.baseBranch} в ${p.repoUrl}?`)) && act(() => api.post(`${base}/sync`, { push: true }))}>
             <Icon name="upload" size={14} /> Отправить (push)
           </button>
         </div>
@@ -817,7 +817,7 @@ function ProjectView({
             labels={labels}
             onSend={(to, body) => act(() => api.post(`${base}/messages`, { to, body }))}
             onDelete={(id) => act(() => api.del(`${base}/messages/${id}`))}
-            onClear={() => confirm('Очистить всю переписку проекта? Задачи и код останутся.') && act(() => api.del(`${base}/messages`))}
+            onClear={async () => (await ask('Очистить всю переписку проекта? Задачи и код останутся.')) && act(() => api.del(`${base}/messages`))}
             mediaUrl={(id) => api.mediaUrl(id)}
           />
         </div>
@@ -851,7 +851,7 @@ function ProjectView({
             <ArtifactsPanel api={api} artifacts={artifacts} tasks={tasks} labels={labels} />
           ) : (
             <>
-          <MediaList media={media} mediaUrl={(id) => api.mediaUrl(id)} onDelete={(id) => confirm('Удалить аудио из хаба? Файл в репозитории останется.') && act(() => api.del(`/api/media/${id}`))} />
+          <MediaList media={media} mediaUrl={(id) => api.mediaUrl(id)} onDelete={async (id) => (await ask('Удалить аудио из хаба? Файл в репозитории останется.')) && act(() => api.del(`/api/media/${id}`))} />
           <Runs runs={runs} />
             </>
           )}
@@ -909,7 +909,7 @@ function ApprovalCard({
           </button>
         ) : a.kind === 'stage' && a.stageId ? (
           <>
-            <button className="ghost danger" onClick={() => confirm('Отклонить результат этапа? Workflow будет приостановлен.') && onStageDecision(a.stageId!, 'reject', resp)}>
+            <button className="ghost danger" onClick={async () => (await ask('Отклонить результат этапа? Workflow будет приостановлен.')) && onStageDecision(a.stageId!, 'reject', resp)}>
               Отклонить
             </button>
             <button onClick={() => onStageDecision(a.stageId!, 'changes', resp)}>Запросить изменения</button>
@@ -1072,7 +1072,7 @@ function Tasks({
                 <button className="primary small" onClick={() => onResume(t.id, comment[t.id] ?? '')}>
                   Ещё один цикл исправлений
                 </button>
-                <button className="small" onClick={() => confirm('Принять последнюю сданную версию как есть, несмотря на замечания?') && onAccept(t.id, comment[t.id] ?? '')}>
+                <button className="small" onClick={async () => (await ask('Принять последнюю сданную версию как есть, несмотря на замечания?')) && onAccept(t.id, comment[t.id] ?? '')}>
                   Принять как есть
                 </button>
                 <button className="ghost danger small" onClick={() => onCancel(t.id)}>

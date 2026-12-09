@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ProductionTool, Project, Settings, ToolExecution, ToolLimits } from '@agent-hub/shared';
 import type { Api } from './api.ts';
 import { fmtSize } from './Artifacts.tsx';
+import { ask } from './Feedback.tsx';
 
 const STATUS_LABEL: Record<ToolExecution['status'], string> = {
   QUEUED: 'В очереди',
@@ -303,7 +304,7 @@ function Registry({ api, refreshKey }: { api: Api; refreshKey: number }) {
             initial={t}
             tool={t}
             onSave={(d) => run(() => api.req('PUT', `/api/production-tools/${t.id}`, d), 'Сохранено')}
-            onDelete={t.builtin ? undefined : () => confirm(`Удалить инструмент «${t.name}»?`) && run(() => api.del(`/api/production-tools/${t.id}`)).then(() => setSelected(null))}
+            onDelete={t.builtin ? undefined : async () => (await ask(`Удалить инструмент «${t.name}»?`)) && run(() => api.del(`/api/production-tools/${t.id}`)).then(() => setSelected(null))}
           />
         ) : (
           <div className="empty">Выберите инструмент слева.</div>

@@ -3,6 +3,7 @@ import type { Agent, ModelOption, ProjectKind, Role } from '@agent-hub/shared';
 import { defaultResponsibilities } from '@agent-hub/shared/prompt';
 import type { Api } from './api.ts';
 import { Icon } from './Icon.tsx';
+import { ask } from './Feedback.tsx';
 
 const ROLE_LABEL: Record<Role, string> = { architect: 'Архитектор', executor: 'Исполнитель' };
 const PROVIDER_LABEL = { codex: 'GPT · Codex CLI', claude: 'Claude · Claude Code' } as const;
@@ -99,7 +100,7 @@ export function AgentSettings({
   };
 
   const reset = async () => {
-    if (!confirm(`Восстановить стандартные настройки агента «${agent.displayName || agent.name}»? Имя, роль, обязанности, инструкции и модель вернутся к значениям по умолчанию.`)) return;
+    if (!(await ask(`Восстановить стандартные настройки агента «${agent.displayName || agent.name}»? Имя, роль, обязанности, инструкции и модель вернутся к значениям по умолчанию.`))) return;
     setBusy(true);
     setMsg(null);
     try {

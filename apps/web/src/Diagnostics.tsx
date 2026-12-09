@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { NameButton } from './NameButton.tsx';
 import type { Api } from './api.ts';
 import { fmtSize } from './Artifacts.tsx';
-import { Skeleton } from './Feedback.tsx';
+import { Skeleton, ask } from './Feedback.tsx';
 
 const mb = (n: number | null | undefined) => (n == null ? '—' : n >= 1024 ? `${(n / 1024).toFixed(1)} ГБ` : `${n} МБ`);
 const at = (s?: string | null) => (s ? new Date(s).toLocaleString() : '—');
@@ -216,7 +216,7 @@ function StorageSection({ api, storage, onChanged }: { api: Api; storage: any; o
     }
   };
   const apply = async () => {
-    if (!pv || !confirm(`Удалить отмеченные промежуточные файлы (${fmtSize(pv.items.filter((i: any) => cats.includes(i.category)).reduce((n: number, i: any) => n + i.bytes, 0))})?`)) return;
+    if (!pv || !(await ask(`Удалить отмеченные промежуточные файлы (${fmtSize(pv.items.filter((i: any) => cats.includes(i.category)).reduce((n: number, i: any) => n + i.bytes, 0))})?`))) return;
     setBusy(true);
     try {
       const r = await api.post('/api/storage/cleanup', { previewId: pv.id, categories: cats });
@@ -436,7 +436,7 @@ export function ReliabilitySettings({ api, settings, onSaved }: { api: Api; sett
             {t.revokedAt && <span className="muted"> · отозван {at(t.revokedAt)}</span>}
           </span>
           {!t.revokedAt && (
-            <button className="small ghost danger" onClick={() => confirm('Отозвать токен? Runner с ним больше не подключится.') && api.del(`/api/security/runner-tokens/${t.id}`).then(loadTokens)}>
+            <button className="small ghost danger" onClick={async () => (await ask('Отозвать токен? Runner с ним больше не подключится.')) && api.del(`/api/security/runner-tokens/${t.id}`).then(loadTokens)}>
               Отозвать
             </button>
           )}

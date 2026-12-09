@@ -629,3 +629,19 @@ html.theme-anim, html.theme-anim *, html.theme-anim *::before { transition: back
 .kb-entry.drop-before::before, .kb-entry.drop-after::after { content: ''; position: absolute; left: 8px; right: 8px; height: 3px; border-radius: 3px; background: var(--accent); box-shadow: 0 0 0 3px var(--accent-soft); }
 .kb-entry.drop-before::before { top: -6px; }
 .kb-entry.drop-after::after { bottom: -6px; }
+
+/* confirm dialog (replaces native confirm/alert) */
+.dialog-overlay { position: fixed; inset: 0; z-index: 120; display: grid; place-items: center; padding: 16px; background: rgba(8, 10, 14, 0.5); backdrop-filter: blur(3px); animation: fade 0.15s ease-out; }
+.dialog-overlay.closing { animation: fade-out 0.14s ease-in forwards; }
+.dialog-overlay.closing .dialog { animation: pop-out 0.14s ease-in forwards; }
+.dialog { width: min(440px, 100%); display: grid; grid-template-columns: auto 1fr; gap: 14px 14px; padding: 20px; box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35); animation: pop 0.2s var(--ease); }
+.dialog-icon { width: 38px; height: 38px; border-radius: 10px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); }
+.dialog-icon.danger { background: color-mix(in srgb, var(--danger) 14%, transparent); color: var(--danger); }
+.dialog-text h3 { margin: 2px 0 6px; font-size: 15px; }
+.dialog-text p { margin: 0; color: var(--muted); line-height: 1.5; overflow-wrap: anywhere; white-space: pre-wrap; }
+.dialog-actions { grid-column: 1 / -1; display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+.dialog-actions button { min-width: 96px; }
+button.danger-solid { background: #dc2626; border-color: #dc2626; color: #fff; }
+button.danger-solid:not(:disabled):hover { background: color-mix(in srgb, var(--danger) 85%, #000); border-color: transparent; color: #fff; }
+@keyframes fade-out { to { opacity: 0; } }
+@keyframes pop-out { to { opacity: 0; transform: translateY(6px) scale(0.98); } }

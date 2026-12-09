@@ -5,6 +5,7 @@ import type { Api } from './api.ts';
 import { TYPE_LABEL } from './Artifacts.tsx';
 import { ArtifactLink } from './ArtifactViewer.tsx';
 import { Icon } from './Icon.tsx';
+import { ask } from './Feedback.tsx';
 
 export const STAGE_LABEL: Record<StageStatus, string> = {
   PENDING: 'Ожидает',
@@ -109,7 +110,7 @@ export function WorkflowPanel({
             </button>
           )}
           {!['COMPLETED', 'CANCELLED', 'FAILED'].includes(run.status) && (
-            <button className="ghost danger small" onClick={() => confirm('Отменить workflow? Незавершённые этапы и их открытые задачи будут отменены.') && act(() => api.post(`${base}/cancel`))}>
+            <button className="ghost danger small" onClick={async () => (await ask('Отменить workflow? Незавершённые этапы и их открытые задачи будут отменены.')) && act(() => api.post(`${base}/cancel`))}>
               Отменить
             </button>
           )}
@@ -228,7 +229,7 @@ function StageDetail({
           )}
           <textarea rows={2} placeholder="Комментарий (для «Запросить изменения» — что исправить)" value={comment} onChange={(e) => setComment(e.target.value)} />
           <div className="actions">
-            <button className="ghost danger small" onClick={() => confirm('Отклонить результат этапа? Workflow будет приостановлен.') && decide('reject')}>
+            <button className="ghost danger small" onClick={async () => (await ask('Отклонить результат этапа? Workflow будет приостановлен.')) && decide('reject')}>
               Отклонить
             </button>
             <button className="small" onClick={() => decide('changes')}>
@@ -326,7 +327,7 @@ export function TemplatesView({ api, refreshKey }: { api: Api; refreshKey: numbe
             template={t}
             onSave={(patch) => run(() => api.req('PUT', `/api/workflow-templates/${t.id}`, patch), 'Сохранено (новая версия шаблона)')}
             onDuplicate={() => run(() => api.post(`/api/workflow-templates/${t.id}/duplicate`)).then((c) => c && setSelected(c.id))}
-            onDelete={() => confirm(`Удалить шаблон «${t.name}»? Идущие workflow не пострадают.`) && run(() => api.del(`/api/workflow-templates/${t.id}`)).then(() => setSelected(null))}
+            onDelete={async () => (await ask(`Удалить шаблон «${t.name}»? Идущие workflow не пострадают.`)) && run(() => api.del(`/api/workflow-templates/${t.id}`)).then(() => setSelected(null))}
           />
         ) : (
           <div className="empty">Выберите шаблон слева.</div>
