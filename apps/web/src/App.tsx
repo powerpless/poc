@@ -22,7 +22,7 @@ import { SettingsView, type SettingsData } from './Settings.tsx';
 import { AgentSettings } from './AgentSettings.tsx';
 import { ArtifactsPanel, TYPE_LABEL } from './Artifacts.tsx';
 import { ReviewHistory, reviewState } from './Reviews.tsx';
-import { ArtifactLink, ArtifactViewer, ViewerProvider, type ViewerTarget } from './ArtifactViewer.tsx';
+import { ArtifactLink, ArtifactViewer, ViewerProvider, type ViewerTarget, renderMarkdown } from './ArtifactViewer.tsx';
 import { ProfilesView } from './Profiles.tsx';
 import { TemplateSelect, TemplatesView, WorkflowPanel } from './Workflow.tsx';
 import { ToolsView } from './Tools.tsx';
@@ -32,7 +32,8 @@ import { Skeleton, Toast, ask } from './Feedback.tsx';
 import { useAppearance } from './theme.ts';
 import { Select } from './Select.tsx';
 import { AnimatePresence, motion } from 'motion/react';
-import { Activity } from './Activity.tsx';
+import * as Menu from '@radix-ui/react-dropdown-menu';
+import { AgentsPanel } from './Activity.tsx';
 
 const AUTONOMY_INFO: Record<Autonomy, string> = {
   manual: 'Каждую задачу и каждое слияние / приёмку результата одобряете вы',
@@ -593,6 +594,7 @@ function ProjectView({
   const [side, setSide] = useState<'artifacts' | 'runs'>('artifacts');
   const showArtifacts = production && side === 'artifacts';
   const [viewer, setViewer] = useState<ViewerTarget | null>(null);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   return (
     <ViewerProvider open={setViewer}>
@@ -612,69 +614,22 @@ function ProjectView({
       />
     )}
     <div className="project">
-      <header className="phead">
-        <div>
+      <header className="phead2">
+        <div className="phead-title">
           <h2>
             {p.name} <span className={`kind-badge ${p.kind}`}>{p.kind === 'production' ? 'Production' : 'Development'}</span>
           </h2>
-          <div className="muted small">
-            {p.kind === 'production' ? (
-              <>рабочая папка: {p.repoPath || 'создаётся runner’ом…'} · запусков {p.runCount}/{p.maxRuns}</>
-            ) : (
-              <>
-                {p.repoUrl ? p.repoUrl : p.repoPath || 'репозиторий будет создан runner’ом'} · {p.baseBranch} · запусков {p.runCount}/{p.maxRuns}
-              </>
-            )}
-          </div>
+          <span className={`run-pill ${p.status}`}>
+            <span className="status-dot running-dot" /> {p.status === 'running' ? 'работает' : 'на паузе'}
+          </span>
+          <span className="meta-chip" title={AUTONOMY_INFO[p.autonomy]}>
+            режим: {p.autonomy}
+          </span>
+          <span className="muted small phead-meta" title={p.repoPath || undefined}>
+            {p.kind === 'production' ? p.repoPath || 'папка создаётся runner’ом…' : p.repoUrl || p.repoPath || 'репозиторий будет создан runner’ом'} · запусков {p.runCount}/{p.maxRuns}
+          </span>
         </div>
-        <div className="controls">
-          <ProfileSelect api={api} compact value={p.profileId ?? ''} onChange={(profileId) => act(() => api.patch(base, { profileId: profileId || null }))} />
-          <label className="limit" title="Сколько раз подряд архитектор может вернуть задачу на исправление, прежде чем она будет приостановлена до вашего решения">
-            <span className="small muted">Циклов исправлений</span>
-            <input
-              type="number"
-              min={0}
-              max={20}
-              value={p.maxIterations}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                if (Number.isInteger(v) && v >= 0 && v <= 20) act(() => api.patch(base, { maxIterations: v }));
-              }}
-            />
-          </label>
-          <label className="limit" title="Сколько раз подряд агент перезапускается после технической ошибки (падение CLI, сеть, таймаут), прежде чем будет приостановлен">
-            <span className="small muted">Повторов при сбоях</span>
-            <input
-              type="number"
-              min={0}
-              max={20}
-              value={p.maxTechRetries}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                if (Number.isInteger(v) && v >= 0 && v <= 20) act(() => api.patch(base, { maxTechRetries: v }));
-              }}
-            />
-          </label>
-          <label className="limit" title="Задача, которая выполняется дольше, приостанавливается до вашего решения (0 — без ограничения)">
-            <span className="small muted">Макс. минут на задачу</span>
-            <input
-              type="number"
-              min={0}
-              max={10080}
-              value={p.maxTaskMinutes}
-              onChange={(e) => {
-                const v = Number(e.target.value);
-                if (Number.isInteger(v) && v >= 0 && v <= 10080) act(() => api.patch(base, { maxTaskMinutes: v }));
-              }}
-            />
-          </label>
-          <Select value={p.autonomy} onChange={(e) => act(() => api.patch(base, { autonomy: e.target.value }))} title={AUTONOMY_INFO[p.autonomy]}>
-            {AUTONOMY_LEVELS.map((a) => (
-              <option key={a} value={a}>
-                {a}
-              </option>
-            ))}
-          </Select>
+        <div className="phead-actions">
           {p.status === 'running' ? (
             <button className="with-icon" onClick={() => act(() => api.patch(base, { status: 'paused' }))}>
               <Icon name="pause" size={14} /> Пауза
@@ -684,14 +639,30 @@ function ProjectView({
               <Icon name="play" size={14} /> Запустить
             </button>
           )}
-          <button
-            className="ghost danger"
-            onClick={onDelete}
-          >
-            Удалить
+          <button className="icon-btn bordered" onClick={() => setSettingsOpen(true)} title="Настройки проекта: профиль, режим, лимиты">
+            <Icon name="sliders" size={16} />
           </button>
+          <Menu.Root>
+            <Menu.Trigger asChild>
+              <button className="icon-btn bordered" aria-label="Ещё">
+                <Icon name="more" size={16} />
+              </button>
+            </Menu.Trigger>
+            <Menu.Portal>
+              <Menu.Content className="menu" align="end" sideOffset={4}>
+                <Menu.Item className="menu-item danger" onSelect={onDelete}>
+                  <Icon name="trash" size={15} /> Удалить проект
+                </Menu.Item>
+              </Menu.Content>
+            </Menu.Portal>
+          </Menu.Root>
         </div>
       </header>
+      <AnimatePresence>
+        {settingsOpen && (
+          <ProjectSettingsDrawer key="drawer" api={api} project={p} act={act} onClose={() => setSettingsOpen(false)} />
+        )}
+      </AnimatePresence>
       {p.autonomy === 'bypass' && <div className="warn">Режим bypass: агенты выполняют любые команды без песочницы.</div>}
       {p.kind === 'development' && p.repoUrl && (
         <div className="repo-bar">
@@ -715,62 +686,36 @@ function ProjectView({
         </div>
       )}
 
-      <div className="agents">
-        {agents.map((a) => (
-          <div key={a.id} className={`agent ${a.state} ${editing === a.name ? 'editing' : ''}`}>
-            <strong title={a.displayName ? `адрес: ${a.name}` : undefined}>{agentLabel(a)}</strong>
-            <span className="muted small">
-              {a.role === 'architect' ? 'архитектор' : 'исполнитель'} · {a.provider}
-              {a.model ? ` · ${a.model}` : ''}
-            </span>
-            {(a.instructions || a.responsibilities !== null) && (
-              <span className="tag" title="У агента изменены обязанности или инструкции">
-                свои инструкции
-              </span>
-            )}
-            <span className={`state ${a.state}`}>{a.state === 'paused' ? 'приостановлен' : a.state}</span>
-            {a.maxRuns != null && (
-              <span className="small muted" title="Запусков с последнего продолжения / лимит агента">
-                {a.runCount}/{a.maxRuns}
-              </span>
-            )}
-            {a.retryAt && a.state !== 'paused' && (
-              <span className="small warn" title={`Технических ошибок подряд: ${a.failCount}`}>
-                повтор в {new Date(a.retryAt).toLocaleTimeString()}
-              </span>
-            )}
-            {a.state === 'paused' ? (
-              <button className="small primary" title={a.pausedReason} onClick={() => act(() => api.post(`${base}/agents/${a.name}/resume`))}>
-                <Icon name="play" size={12} /> Продолжить
-              </button>
-            ) : (
-              <button className="ghost small" onClick={() => act(() => api.post(`${base}/agents/${a.name}/wake`))} disabled={p.status !== 'running'}>
-                разбудить
-              </button>
-            )}
-            {a.state === 'paused' && <div className="agent-pause small warn">
-                <Icon name="pause" size={12} /> {a.pausedReason}
-              </div>}
-            <button
-              className="ghost small"
-              aria-expanded={editing === a.name}
-              onClick={() => setEditing(editing === a.name ? null : a.name)}
-              title="Имя, роль, обязанности, инструкции, модель"
-            >
-              <Icon name="sliders" size={13} /> настроить
-            </button>
-          </div>
-        ))}
-      </div>
-      <Activity
+      {pending.length > 0 && (
+        <section className="approvals decisions">
+          <h3>
+            <Icon name="alert" size={16} /> Нужно ваше решение ({pending.length})
+          </h3>
+          {pending.map((a) => (
+            <ApprovalCard
+              key={a.id}
+              a={a}
+              production={production}
+              artifactUrl={(id, v) => api.artifactUrl(id, v, true)}
+              onResolve={(decision, response) => act(() => api.post(`/api/approvals/${a.id}`, { decision, response }))}
+              onStageDecision={(stageId, decision, comment) => act(() => api.post(`/api/workflow/stages/${stageId}/decision`, { decision, comment }))}
+            />
+          ))}
+        </section>
+      )}
+      <AgentsPanel
         agents={agents}
         runs={runs}
         tasks={tasks}
         workflow={state.workflow ?? null}
         projectRunning={p.status === 'running'}
-        labels={labels}
         runnerOnline={runnerOnline}
+        pendingDecisions={pending.length}
+        labels={labels}
+        editing={editing}
+        onEdit={setEditing}
         onWake={(name) => act(() => api.post(`${base}/agents/${name}/wake`))}
+        onResume={(name) => act(() => api.post(`${base}/agents/${name}/resume`))}
       />
       {editingAgent && (
         <AgentSettings
@@ -797,21 +742,6 @@ function ProjectView({
         act={act}
       />
 
-      {pending.length > 0 && (
-        <section className="approvals">
-          <h3>Нужно ваше решение ({pending.length})</h3>
-          {pending.map((a) => (
-            <ApprovalCard
-              key={a.id}
-              a={a}
-              production={production}
-              artifactUrl={(id, v) => api.artifactUrl(id, v, true)}
-              onResolve={(decision, response) => act(() => api.post(`/api/approvals/${a.id}`, { decision, response }))}
-              onStageDecision={(stageId, decision, comment) => act(() => api.post(`/api/workflow/stages/${stageId}/decision`, { decision, comment }))}
-            />
-          ))}
-        </section>
-      )}
 
       <div className="tabs">
         <button className={tab === 'chat' ? 'active' : ''} onClick={() => setTab('chat')}>
@@ -878,6 +808,94 @@ function ProjectView({
   );
 }
 
+/** Rarely changed project settings, out of the page header. */
+function ProjectSettingsDrawer({ api, project: p, act, onClose }: { api: Api; project: Project; act: (fn: () => Promise<unknown>) => void; onClose: () => void }) {
+  const base = `/api/projects/${p.id}`;
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => e.key === 'Escape' && onClose();
+    window.addEventListener('keydown', k);
+    return () => window.removeEventListener('keydown', k);
+  }, []);
+  const num = (key: 'maxIterations' | 'maxTechRetries' | 'maxTaskMinutes', max: number) => (
+    <input
+      type="number"
+      min={0}
+      max={max}
+      value={p[key]}
+      onChange={(e) => {
+        const v = Number(e.target.value);
+        if (Number.isInteger(v) && v >= 0 && v <= max) act(() => api.patch(base, { [key]: v }));
+      }}
+    />
+  );
+  return (
+    <motion.div className="drawer-overlay" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+      <motion.aside
+        className="drawer card"
+        role="dialog"
+        aria-label="Настройки проекта"
+        initial={{ x: 40, opacity: 0 }}
+        animate={{ x: 0, opacity: 1 }}
+        exit={{ x: 40, opacity: 0 }}
+        transition={{ type: 'spring', stiffness: 420, damping: 38 }}
+      >
+        <div className="drawer-head">
+          <h3>Настройки проекта</h3>
+          <button className="icon-btn" onClick={onClose} aria-label="Закрыть">
+            <Icon name="x" />
+          </button>
+        </div>
+        <ProfileSelect api={api} value={p.profileId ?? ''} onChange={(profileId) => act(() => api.patch(base, { profileId: profileId || null }))} />
+        <label>
+          Режим автономности
+          <Select value={p.autonomy} onChange={(e) => act(() => api.patch(base, { autonomy: e.target.value }))}>
+            {AUTONOMY_LEVELS.map((a) => (
+              <option key={a} value={a}>
+                {a}
+              </option>
+            ))}
+          </Select>
+          <span className="muted small">{AUTONOMY_INFO[p.autonomy]}</span>
+        </label>
+        {p.autonomy === 'bypass' && <div className="warn small">Режим bypass: агенты выполняют любые команды без песочницы.</div>}
+        <div className="row">
+          <label>
+            Циклов исправлений
+            {num('maxIterations', 20)}
+            <span className="muted small">Сколько раз подряд задачу можно вернуть на доработку до паузы.</span>
+          </label>
+          <label>
+            Повторов при сбоях
+            {num('maxTechRetries', 20)}
+            <span className="muted small">Перезапуски после технической ошибки (CLI, сеть, таймаут).</span>
+          </label>
+        </div>
+        <label>
+          Макс. минут на задачу
+          {num('maxTaskMinutes', 10080)}
+          <span className="muted small">Дольше — пауза до вашего решения. 0 — без ограничения.</span>
+        </label>
+        <div className="muted small">Изменения сохраняются сразу.</div>
+      </motion.aside>
+    </motion.div>
+  );
+}
+
+function ApprovalDetails({ text }: { text: string }) {
+  const long = text.length > 400 || text.split(String.fromCharCode(10)).length > 6;
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <pre className={`details ${long && !open ? 'folded' : ''}`}>{text}</pre>
+      {long && (
+        <button className="fold-btn" onClick={() => setOpen(!open)}>
+          {open ? 'свернуть' : 'показать целиком'}
+        </button>
+      )}
+    </>
+  );
+}
+
 function ApprovalCard({
   a,
   production,
@@ -900,7 +918,7 @@ function ApprovalCard({
         {kind} · от {a.requestedBy}
       </div>
       <strong>{a.title}</strong>
-      {a.details && <pre className="details">{a.details}</pre>}
+      {a.details && <ApprovalDetails text={a.details} />}
       {a.artifactVersions?.length > 0 && (
         <div className="small">
           <span className="muted">Решение относится к версиям: </span>
@@ -1006,7 +1024,7 @@ function Chat({
                 <Icon name="x" size={13} />
               </button>
             </div>
-            <div className="body">{m.body}</div>
+            <MessageBody body={m.body} system={m.from === 'system'} />
             {m.mediaId && <AudioPlayer src={mediaUrl(m.mediaId)} />}
           </motion.div>
         ))}
@@ -1035,6 +1053,27 @@ function Chat({
   );
 }
 
+/** Message text: markdown for people and agents (sanitised), plain for system notes; long ones folded. */
+function MessageBody({ body, system }: { body: string; system: boolean }) {
+  const long = body.length > (system ? 220 : 600) || body.split('\n').length > (system ? 2 : 8);
+  const [open, setOpen] = useState(false);
+  const html = useMemo(() => (system ? '' : renderMarkdown(body)), [body, system]);
+  return (
+    <>
+      {system ? (
+        <div className={`body plain ${long && !open ? 'folded sys' : ''}`}>{body}</div>
+      ) : (
+        <div className={`body markdown-msg ${long && !open ? 'folded' : ''}`} dangerouslySetInnerHTML={{ __html: html }} />
+      )}
+      {long && (
+        <button className="fold-btn" onClick={() => setOpen(!open)}>
+          {open ? 'свернуть' : 'показать целиком'}
+        </button>
+      )}
+    </>
+  );
+}
+
 function Tasks({
   tasks,
   production,
@@ -1060,6 +1099,7 @@ function Tasks({
   onResume: (id: string, comment: string) => void;
   onAccept: (id: string, comment: string) => void;
 }) {
+  const [adding, setAdding] = useState(false);
   const [title, setTitle] = useState('');
   const [desc, setDesc] = useState('');
   const order: TaskStatus[] = ['paused', 'proposed', 'review', 'merge_pending', 'in_progress', 'todo', 'done', 'cancelled'];
@@ -1176,21 +1216,35 @@ function Tasks({
         );
       })}
       </AnimatePresence>
-      <form
-        className="newtask"
-        onSubmit={(e) => {
-          e.preventDefault();
-          if (!title.trim()) return;
-          onCreate(title.trim(), desc.trim());
-          setTitle('');
-          setDesc('');
-        }}
-      >
-        <div className="small muted">Поставить задачу исполнителю напрямую</div>
-        <input placeholder="Заголовок" value={title} onChange={(e) => setTitle(e.target.value)} />
-        <textarea rows={2} placeholder="Описание и критерии готовности" value={desc} onChange={(e) => setDesc(e.target.value)} />
-        <button>Добавить</button>
-      </form>
+      {!adding ? (
+        <button className="ghost newtask-btn" onClick={() => setAdding(true)} title="Поставить задачу исполнителю напрямую, минуя архитектора">
+          <Icon name="plus" size={14} /> Задача исполнителю
+        </button>
+      ) : (
+        <form
+          className="newtask"
+          onSubmit={(e) => {
+            e.preventDefault();
+            if (!title.trim()) return;
+            onCreate(title.trim(), desc.trim());
+            setTitle('');
+            setDesc('');
+            setAdding(false);
+          }}
+        >
+          <div className="small muted">Задача исполнителю напрямую</div>
+          <input autoFocus placeholder="Заголовок" value={title} onChange={(e) => setTitle(e.target.value)} onKeyDown={(e) => e.key === 'Escape' && setAdding(false)} />
+          <textarea rows={3} placeholder="Описание и критерии готовности" value={desc} onChange={(e) => setDesc(e.target.value)} />
+          <div className="actions">
+            <button type="button" className="ghost" onClick={() => setAdding(false)}>
+              Отмена
+            </button>
+            <button className="primary" disabled={!title.trim()}>
+              Добавить
+            </button>
+          </div>
+        </form>
+      )}
     </div>
   );
 }

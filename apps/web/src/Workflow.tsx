@@ -9,6 +9,7 @@ import { ask } from './Feedback.tsx';
 import { Select } from './Select.tsx';
 import { Reorder, useDragControls } from 'motion/react';
 import type React from 'react';
+import * as Menu from '@radix-ui/react-dropdown-menu';
 
 export const STAGE_LABEL: Record<StageStatus, string> = {
   PENDING: 'Ожидает',
@@ -87,16 +88,31 @@ export function WorkflowPanel({
   const sel = stages.find((s) => s.id === open) ?? null;
 
   return (
-    <div className={`card workflow run-${run.status}`}>
-      <div className="wf-head">
-        <div>
-          <strong>Workflow «{run.templateName}»</strong> <span className="small muted">v{run.templateVersion} · {RUN_LABEL[run.status]}</span>
-          <div className="small">
-            Этап {Math.min(run.currentIndex + 1, stages.length)}/{stages.length}: <strong>{cur?.name}</strong> — {STAGE_LABEL[cur?.status ?? 'PENDING']} · ответственный:{' '}
-            {responsible ? `${responsible.displayName || responsible.name} (${curDef.role === 'architect' ? 'архитектор' : 'исполнитель'})` : curDef?.role}
-          </div>
+    <div className={`card workflow compact run-${run.status}`}>
+      <div className="wf-line">
+        <div className="wf-title">
+          <strong>{run.templateName}</strong>
+          <span className={`wf-run-pill ${run.status}`}>{RUN_LABEL[run.status]}</span>
+          <span className="small muted">
+            этап {Math.min(run.currentIndex + 1, stages.length)}/{stages.length} · {done} готово
+          </span>
         </div>
-        <div className="actions">
+        <div className="wf-steps" role="list" aria-label="Этапы workflow">
+          {stages.map((s, i) => (
+            <div key={s.id} className="wf-step-wrap" role="listitem">
+              {i > 0 && <span className={`wf-link ${stages[i - 1].status === 'COMPLETED' ? 'done' : ''}`} />}
+              <button
+                className={`wf-step ${s.status} ${s.index === run.currentIndex ? 'current' : ''} ${open === s.id ? 'open' : ''}`}
+                onClick={() => setOpen(open === s.id ? null : s.id)}
+                title={`${s.index + 1}. ${s.name} — ${STAGE_LABEL[s.status]}`}
+                aria-label={`Этап ${s.index + 1}: ${s.name}, ${STAGE_LABEL[s.status]}`}
+              >
+                {s.status === 'COMPLETED' ? <Icon name="check" size={12} /> : s.index + 1}
+              </button>
+            </div>
+          ))}
+        </div>
+        <div className="wf-actions">
           {run.status === 'PENDING' && (
             <button className="primary small" onClick={() => act(() => api.post(`${base}/start`))}>
               <Icon name="play" size={12} /> Запустить workflow
@@ -112,33 +128,45 @@ export function WorkflowPanel({
               <Icon name="play" size={12} /> Возобновить
             </button>
           )}
-          {!['COMPLETED', 'CANCELLED', 'FAILED'].includes(run.status) && (
-            <button className="ghost danger small" onClick={async () => (await ask('Отменить workflow? Незавершённые этапы и их открытые задачи будут отменены.')) && act(() => api.post(`${base}/cancel`))}>
-              Отменить
-            </button>
+          {!['COMPLETED', 'CANCELLED'].includes(run.status) && (
+            <Menu.Root>
+              <Menu.Trigger asChild>
+                <button className="icon-btn" aria-label="Действия workflow">
+                  <Icon name="more" size={16} />
+                </button>
+              </Menu.Trigger>
+              <Menu.Portal>
+                <Menu.Content className="menu" align="end" sideOffset={4}>
+                  <Menu.CheckboxItem className="menu-item" checked={run.autoRecoverStale} onCheckedChange={(v) => act(() => api.post(`${base}/auto-recover`, { enabled: !!v }))}>
+                    <span className="menu-check">{run.autoRecoverStale && <Icon name="check" size={14} />}</span>
+                    Автоматически перепроверять устаревшие этапы
+                  </Menu.CheckboxItem>
+                  {run.status !== 'FAILED' && (
+                    <>
+                      <Menu.Separator className="menu-sep" />
+                      <Menu.Item className="menu-item danger" onSelect={async () => (await ask('Отменить workflow? Незавершённые этапы и их открытые задачи будут отменены.')) && act(() => api.post(`${base}/cancel`))}>
+                        <Icon name="x" size={15} /> Отменить workflow
+                      </Menu.Item>
+                    </>
+                  )}
+                </Menu.Content>
+              </Menu.Portal>
+            </Menu.Root>
           )}
         </div>
       </div>
-      <div className="wf-progress" role="progressbar" aria-valuemin={0} aria-valuemax={stages.length} aria-valuenow={done}>
-        <div style={{ width: `${(done / stages.length) * 100}%` }} />
-      </div>
-      {!['COMPLETED', 'CANCELLED'].includes(run.status) && (
-        <label className="check small">
-          <input type="checkbox" checked={run.autoRecoverStale} onChange={(e) => act(() => api.post(`${base}/auto-recover`, { enabled: e.target.checked }))} />
-          автоматически перепроверять зависимые устаревшие этапы (с ревью и согласованиями)
-        </label>
-      )}
+      <button className="wf-current" onClick={() => setOpen(open === cur?.id ? null : (cur?.id ?? null))} aria-expanded={!!sel}>
+        <span className={`st ${cur?.status}`}>{STAGE_LABEL[cur?.status ?? 'PENDING']}</span>
+        <strong>{cur?.name}</strong>
+        <span className="muted small">
+          ответственный: {responsible ? `${responsible.displayName || responsible.name} (${curDef?.role === 'architect' ? 'архитектор' : 'исполнитель'})` : curDef?.role}
+          {pendingGate ? ' · ждёт вашего решения' : ''}
+        </span>
+        <span className="wf-more muted small">
+          {sel ? 'скрыть' : 'подробнее'} <Icon name={sel ? 'up' : 'down'} size={12} />
+        </span>
+      </button>
       {run.reason && <div className="warn small">Причина остановки: {run.reason}</div>}
-      {pendingGate && <div className="small">Ожидает вашего решения — см. «Нужно ваше решение» выше или откройте этап.</div>}
-      <div className="wf-stages">
-        {stages.map((s) => (
-          <button key={s.id} className={`wf-stage ${s.status} ${s.index === run.currentIndex ? 'current' : ''} ${open === s.id ? 'open' : ''}`} onClick={() => setOpen(open === s.id ? null : s.id)} title={`${s.name}: ${STAGE_LABEL[s.status]}`}>
-            <span className="n">{s.index + 1}</span>
-            <span className="nm">{s.name}</span>
-            <span className={`st ${s.status}`}>{STAGE_LABEL[s.status]}</span>
-          </button>
-        ))}
-      </div>
       {sel && <StageDetail api={api} stage={sel} def={run.stages[sel.index]} tasks={tasks} reviews={reviews} artifacts={artifacts} approval={approvals.find((a) => a.stageId === sel.id && a.status === 'pending') ?? null} act={act} />}
     </div>
   );

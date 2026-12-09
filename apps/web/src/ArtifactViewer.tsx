@@ -34,7 +34,7 @@ export function ArtifactLink({ artifactId, version, approvalId, children, classN
 // ----------------------------------------------------------------- markdown
 
 let hooked = false;
-function renderMarkdown(text: string): string {
+export function renderMarkdown(text: string): string {
   if (!hooked) {
     hooked = true;
     DOMPurify.addHook('afterSanitizeAttributes', (node) => {

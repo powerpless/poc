@@ -1,19 +1,19 @@
-// "What is happening right now": one line per agent — working (live timer + the latest action from the turn's
-// streamed log), queued, paused, or idle since when — and a warning when a running workflow stage has nobody
-// working on it, so a finished turn is never mistaken for a hang (or the other way round).
+// Agents block: one row per agent with everything about it — role / provider, live status (working with a timer
+// and the latest meaningful action, queued, paused, idle since when), and its buttons (log, wake / continue,
+// settings). Plus a warning when a running workflow stage has nobody working on it (unless it is waiting for
+// the human's decision — then that is said instead).
 import { useEffect, useRef, useState } from 'react';
 import type { Agent, Run, Task, WorkflowState } from '@agent-hub/shared';
 import { Icon } from './Icon.tsx';
 
 const ACTIVE_STAGE = ['RUNNING', 'IN_REVIEW'];
 
-function useNow(active: boolean) {
+function useNow() {
   const [now, setNow] = useState(Date.now());
   useEffect(() => {
-    if (!active) return;
     const t = setInterval(() => setNow(Date.now()), 1000);
     return () => clearInterval(t);
-  }, [active]);
+  }, []);
   return now;
 }
 
@@ -21,100 +21,151 @@ const dur = (ms: number) => {
   const s = Math.max(0, Math.floor(ms / 1000));
   const m = Math.floor(s / 60);
   const h = Math.floor(m / 60);
-  return h ? `${h} ч ${m % 60} мин` : m ? `${m} мин ${String(s % 60).padStart(2, '0')} с` : `${s} с`;
+  return h ? `${h} ч ${m % 60} мин` : m ? `${m}:${String(s % 60).padStart(2, '0')}` : `${s} с`;
 };
 const ago = (iso: string, now: number) => {
   const m = Math.floor((now - Date.parse(iso)) / 60000);
-  return m < 1 ? 'только что' : m < 60 ? `${m} мин назад` : `${Math.floor(m / 60)} ч назад`;
+  return m < 1 ? 'только что' : m < 60 ? `${m} мин назад` : m < 1440 ? `${Math.floor(m / 60)} ч назад` : new Date(iso).toLocaleDateString();
 };
-/** Meaningful lines of a turn log (the runner already summarises CLI events into short lines). */
+/** Lines of a turn log (the runner already summarises CLI events into short lines). */
 const logLines = (log: string) =>
   log
     .split('\n')
     .map((l) => l.trim())
-    .filter((l) => l && !/^[-—]{3,}/.test(l));
+    .filter(Boolean);
+/** Technical lines (session start, token counters, turn totals) — kept in the log, not shown as "the last action". */
+const TECHNICAL = /^(▶ |• session started|— (turn done|success|error|done)|— \w+(_\w+)*( \(error\))?, \d+ turns|\(in \d+ \/ out \d+)/;
+const lastAction = (lines: string[]) => [...lines].reverse().find((l) => !TECHNICAL.test(l)) ?? '';
+const clean = (l: string) => l.replace(/^💬\s*/, '');
 
-export function Activity({
+export function AgentsPanel({
   agents,
   runs,
   tasks,
   workflow,
   projectRunning,
-  labels,
   runnerOnline,
+  pendingDecisions,
+  labels,
+  editing,
+  onEdit,
   onWake,
+  onResume,
 }: {
   agents: Agent[];
   runs: Run[];
   tasks: Task[];
   workflow: WorkflowState | null;
   projectRunning: boolean;
-  labels: Record<string, string>;
   runnerOnline: boolean;
+  pendingDecisions: number;
+  labels: Record<string, string>;
+  editing: string | null;
+  onEdit: (name: string | null) => void;
   onWake: (agent: string) => void;
+  onResume: (agent: string) => void;
 }) {
-  const anyRunning = runs.some((r) => r.status === 'running');
-  const now = useNow(true);
+  const now = useNow();
   const [openLog, setOpenLog] = useState<string | null>(null);
   const lastOf = (name: string) => runs.filter((r) => r.agent === name).sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
 
-  // A running workflow stage that nobody is working on.
   const cur = workflow && workflow.run.status === 'RUNNING' ? workflow.stages[workflow.run.currentIndex] : null;
   const curDef = cur && workflow ? workflow.run.stages[cur.index] : null;
-  const busy = agents.some((a) => a.state === 'running' || a.state === 'queued') || anyRunning;
-  const stalled = !!(projectRunning && cur && curDef && ACTIVE_STAGE.includes(cur.status) && !busy);
-  const responsible = curDef ? agents.find((a) => a.role === (curDef.role === 'architect' ? 'architect' : 'executor')) : undefined;
+  const busy = agents.some((a) => a.state === 'running' || a.state === 'queued') || runs.some((r) => r.status === 'running');
+  const stageIdle = !!(projectRunning && cur && curDef && ACTIVE_STAGE.includes(cur.status) && !busy);
   const architect = agents.find((a) => a.role === 'architect');
-  const wakeTarget = curDef?.role === 'architect' || !tasks.some((t) => t.stageId === cur?.id && ['todo', 'in_progress'].includes(t.status)) ? architect : responsible;
+  const executor = agents.find((a) => a.role === 'executor');
+  const wakeTarget = curDef?.role === 'architect' || !tasks.some((t) => t.stageId === cur?.id && ['todo', 'in_progress'].includes(t.status)) ? architect : executor;
   const lastResp = wakeTarget ? lastOf(wakeTarget.name) : undefined;
 
   return (
-    <section className="activity-panel">
+    <section className="agents-panel">
       {agents.map((a) => {
         const r = lastOf(a.name);
         const running = r?.status === 'running' || a.state === 'running';
         const lines = r ? logLines(r.log) : [];
-        const last = lines.at(-1) ?? '';
+        const last = clean(lastAction(lines));
+        const custom = !!(a.instructions || a.responsibilities !== null);
         return (
-          <div key={a.id} className={`activity-row ${running ? 'running' : a.state}`}>
+          <div key={a.id} className={`agent-row ${running ? 'running' : a.state} ${editing === a.name ? 'editing' : ''}`}>
             <span className="activity-dot" />
-            <strong>{labels[a.name] ?? a.name}</strong>
-            {running && r ? (
-              <>
-                <span className="activity-state">работает · {dur(now - Date.parse(r.startedAt))}</span>
-                <span className="activity-last" title={last}>
-                  {last || 'запуск CLI…'}
-                </span>
-              </>
-            ) : a.state === 'queued' ? (
-              <span className={`activity-state ${runnerOnline ? '' : 'warn-text'}`}>{runnerOnline ? 'в очереди — ход вот-вот начнётся' : 'в очереди, но runner не подключён — ход не начнётся (Настройки → Runner)'}</span>
-            ) : a.state === 'paused' ? (
-              <span className="activity-state warn-text">на паузе — {a.pausedReason || 'см. причину выше'}</span>
-            ) : r ? (
-              <>
-                <span className="activity-state">
-                  ждёт · последний ход {r.status === 'error' ? 'завершился с ошибкой' : 'завершён'} {ago(r.finishedAt ?? r.startedAt, now)}
-                  {r.finishedAt ? ` (длился ${dur(Date.parse(r.finishedAt) - Date.parse(r.startedAt))})` : ''}
-                </span>
-                {last && (
-                  <span className="activity-last muted" title={last}>
-                    {last}
+            <div className="agent-id">
+              <strong title={a.displayName ? `адрес: ${a.name}` : undefined}>{labels[a.name] ?? a.name}</strong>
+              <span className="muted small">
+                {a.role === 'architect' ? 'архитектор' : 'исполнитель'} · {a.provider}
+                {a.model ? ` · ${a.model}` : ''}
+                {custom ? ' · свои инструкции' : ''}
+              </span>
+            </div>
+            <div className="agent-status">
+              {running && r ? (
+                <>
+                  <span className="activity-state">работает {dur(now - Date.parse(r.startedAt))}</span>
+                  <span className="activity-last" title={last}>
+                    {last || 'запуск CLI…'}
                   </span>
-                )}
-              </>
-            ) : (
-              <span className="activity-state muted">ещё не запускался</span>
-            )}
-            {r && (
-              <button className="ghost small activity-log-btn" aria-expanded={openLog === a.name} onClick={() => setOpenLog(openLog === a.name ? null : a.name)}>
-                журнал <Icon name={openLog === a.name ? 'up' : 'down'} size={12} />
+                </>
+              ) : a.state === 'queued' ? (
+                <span className={`activity-state ${runnerOnline ? '' : 'warn-text'}`}>{runnerOnline ? 'в очереди — ход вот-вот начнётся' : 'в очереди, но runner не подключён — ход не начнётся'}</span>
+              ) : a.state === 'paused' ? (
+                <span className="activity-state warn-text" title={a.pausedReason}>
+                  на паузе — {a.pausedReason || 'см. журнал'}
+                </span>
+              ) : r ? (
+                <>
+                  <span className="activity-state">
+                    {r.status === 'error' ? 'ошибка в последнем ходе' : 'ждёт'} · {ago(r.finishedAt ?? r.startedAt, now)}
+                  </span>
+                  {last && (
+                    <span className="activity-last muted" title={last}>
+                      {last}
+                    </span>
+                  )}
+                </>
+              ) : (
+                <span className="activity-state muted">ещё не запускался</span>
+              )}
+              {a.retryAt && a.state !== 'paused' && (
+                <span className="small warn-text" title={`Технических ошибок подряд: ${a.failCount}`}>
+                  повтор в {new Date(a.retryAt).toLocaleTimeString()}
+                </span>
+              )}
+            </div>
+            <div className="agent-actions">
+              {a.maxRuns != null && (
+                <span className="small muted" title="Запусков с последнего продолжения / лимит агента">
+                  {a.runCount}/{a.maxRuns}
+                </span>
+              )}
+              {r && (
+                <button className="ghost small" aria-expanded={openLog === a.name} onClick={() => setOpenLog(openLog === a.name ? null : a.name)} title="Журнал текущего / последнего хода">
+                  журнал <Icon name={openLog === a.name ? 'up' : 'down'} size={12} />
+                </button>
+              )}
+              {a.state === 'paused' ? (
+                <button className="small primary" onClick={() => onResume(a.name)} title={a.pausedReason}>
+                  <Icon name="play" size={12} /> Продолжить
+                </button>
+              ) : (
+                <button className="ghost small" onClick={() => onWake(a.name)} disabled={!projectRunning || running} title={projectRunning ? 'Запустить ход агента сейчас' : 'Проект на паузе'}>
+                  разбудить
+                </button>
+              )}
+              <button className="icon-btn" aria-expanded={editing === a.name} onClick={() => onEdit(editing === a.name ? null : a.name)} title="Настройки агента: имя, роль, обязанности, инструкции, модель">
+                <Icon name="sliders" size={15} />
               </button>
-            )}
+            </div>
             {openLog === a.name && r && <LiveLog lines={lines} reason={r.reason} />}
           </div>
         );
       })}
-      {stalled && cur && curDef && (
+      {stageIdle && cur && pendingDecisions > 0 && (
+        <div className="stall info">
+          <Icon name="info" size={16} />
+          <div>Этап «{cur.name}» ждёт вашего решения — см. блок «Нужно ваше решение» выше.</div>
+        </div>
+      )}
+      {stageIdle && cur && pendingDecisions === 0 && (
         <div className="stall">
           <Icon name="alert" size={16} />
           <div>
@@ -122,7 +173,7 @@ export function Activity({
             {lastResp
               ? `Последний ход ${labels[lastResp.agent] ?? lastResp.agent} ${lastResp.status === 'error' ? 'завершился с ошибкой' : 'завершён'} ${ago(lastResp.finishedAt ?? lastResp.startedAt, now)}, этап не закрыт.`
               : 'Ходов по этапу ещё не было.'}{' '}
-            Хаб сам напомнит архитектору (до двух раз), затем поставит этап на паузу. Посмотрите журнал или разбудите агента.
+            Хаб сам напомнит архитектору (до двух раз), затем поставит этап на паузу.
           </div>
           {wakeTarget && (
             <button className="small primary" onClick={() => onWake(wakeTarget.name)}>

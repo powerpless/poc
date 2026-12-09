@@ -477,8 +477,8 @@ try {
   await js(`location.hash = '#${W.id}'; location.reload();`);
   await sleep(1500);
   await js(helpers);
-  await waitJs(`!!document.querySelector('.wf-stage')`, 'workflow panel');
-  await js(`document.querySelector('.wf-stage').click()`);
+  await waitJs(`!!document.querySelector('.wf-step')`, 'workflow panel');
+  await js(`document.querySelector('.wf-step').click()`);
   await waitJs(`!!document.querySelector('.wf-detail .linklike')`, 'stage versions');
   await js(`document.querySelector('.wf-detail .linklike').click()`);
   await waitJs(`window.vtext().includes('Согласование этапа') && !!document.querySelector('.viewer .markdown h1')`, 'viewer from stage');

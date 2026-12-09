@@ -19,6 +19,8 @@ import {
   LogOut,
   Menu,
   Monitor,
+  MoreHorizontal,
+  MessageSquarePlus,
   Moon,
   Music,
   PanelLeft,
@@ -72,6 +74,8 @@ const ICONS = {
   info: Info,
   alert: CircleAlert,
   ok: CircleCheck,
+  more: MoreHorizontal,
+  newtask: MessageSquarePlus,
 } satisfies Record<string, LucideIcon>;
 
 export type IconName = keyof typeof ICONS;
