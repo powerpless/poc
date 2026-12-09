@@ -4,6 +4,7 @@ import { defaultResponsibilities } from '@agent-hub/shared/prompt';
 import type { Api } from './api.ts';
 import { Icon } from './Icon.tsx';
 import { ask } from './Feedback.tsx';
+import { Select } from './Select.tsx';
 
 const ROLE_LABEL: Record<Role, string> = { architect: 'Архитектор', executor: 'Исполнитель' };
 const PROVIDER_LABEL = { codex: 'GPT · Codex CLI', claude: 'Claude · Claude Code' } as const;
@@ -154,10 +155,10 @@ export function AgentSettings({
         </label>
         <label>
           Роль
-          <select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value as Role })} disabled={hasOpenTasks && form.role === agent.role}>
+          <Select value={form.role} onChange={(e) => setForm({ ...form, role: e.target.value as Role })} disabled={hasOpenTasks && form.role === agent.role}>
             <option value={agent.role}>{ROLE_LABEL[agent.role]}</option>
             <option value={otherRole}>{ROLE_LABEL[otherRole]}</option>
-          </select>
+          </Select>
           <span className="muted small">
             {hasOpenTasks
               ? 'Смена роли доступна, когда нет открытых задач.'
@@ -175,7 +176,7 @@ export function AgentSettings({
       <label>
         Модель
         {!customModel ? (
-          <select
+          <Select
             value={form.model}
             onChange={(e) => {
               if (e.target.value === '__custom__') {
@@ -193,7 +194,7 @@ export function AgentSettings({
               </option>
             ))}
             <option value="__custom__">Другая модель…</option>
-          </select>
+          </Select>
         ) : (
           <div className="inline">
             <input value={form.model} onChange={(e) => setForm({ ...form, model: e.target.value })} placeholder="идентификатор модели" autoFocus />

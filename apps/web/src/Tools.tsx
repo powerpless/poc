@@ -3,6 +3,7 @@ import type { ProductionTool, Project, Settings, ToolExecution, ToolLimits } fro
 import type { Api } from './api.ts';
 import { fmtSize } from './Artifacts.tsx';
 import { ask } from './Feedback.tsx';
+import { Select } from './Select.tsx';
 
 const STATUS_LABEL: Record<ToolExecution['status'], string> = {
   QUEUED: 'В очереди',
@@ -455,11 +456,11 @@ function ToolEditor({ initial, tool, isNew, onSave, onDelete }: { initial: Produ
           <div className="row">
             <label>
               Прогресс
-              <select value={f.progress} onChange={(e) => setF({ ...f, progress: e.target.value as any })}>
+              <Select value={f.progress} onChange={(e) => setF({ ...f, progress: e.target.value as any })}>
                 <option value="none">нет</option>
                 <option value="lines">строки «PROGRESS 0.42» / «PROGRESS 42%»</option>
                 <option value="ffmpeg">ffmpeg -progress</option>
-              </select>
+              </Select>
             </label>
             <label>
               stdout в файл (имя output_path параметра)

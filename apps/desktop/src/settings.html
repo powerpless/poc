@@ -27,9 +27,12 @@
       button.ghost { background: transparent; color: var(--text); border: 1px solid var(--border); }
       button:disabled { opacity: .6; }
       code { font-size: 12px; overflow-wrap: anywhere; }
+      .titlebar { position: fixed; top: 0; left: 0; right: 0; height: 36px; -webkit-app-region: drag; display: flex; align-items: center; padding-left: 14px; font-size: 12px; color: var(--muted); background: var(--panel); border-bottom: 1px solid var(--border); }
+      body { padding-top: 52px; }
     </style>
   </head>
   <body>
+    <div class="titlebar">Agent Hub — настройки приложения</div>
     <form id="f">
       <h1>Agent Hub</h1>
       <div class="modes">
@@ -60,7 +63,7 @@
       </label>
       <div class="muted">Лучше не в OneDrive: синхронизация мешает git и большим файлам.</div>
       <div id="err" class="error"></div>
-      <button id="save">Сохранить и подключиться</button>
+      <div class="row"><button id="save" style="flex:1">Сохранить и подключиться</button><button type="button" class="ghost" id="back">Назад к хабу</button></div>
     </form>
     <script>
       const f = document.getElementById('f');
@@ -105,6 +108,7 @@
         btn.textContent = 'Сохранить и подключиться';
         if (!r.ok) err.textContent = r.error;
       };
+      document.getElementById("back").addEventListener("click", () => window.agentHub.action("hub"));
     </script>
   </body>
 </html>

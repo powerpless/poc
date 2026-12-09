@@ -45,6 +45,14 @@ function apply() {
   root.dataset.theme = resolvedTheme();
   root.dataset.accent = state.accent;
   root.style.colorScheme = resolvedTheme();
+  // Desktop app: window buttons and background follow the theme.
+  const bridge = (window as unknown as { agentHub?: { setTheme?: (t: { dark: boolean; bg: string; fg: string }) => void } }).agentHub;
+  if (bridge?.setTheme) {
+    const css = getComputedStyle(root);
+    const hex = (v: string, fallback: string) => (/^#[0-9a-f]{6}$/i.test(v.trim()) ? v.trim() : fallback);
+    const dark = resolvedTheme() === 'dark';
+    bridge.setTheme({ dark, bg: hex(css.getPropertyValue('--panel'), dark ? '#171a21' : '#ffffff'), fg: hex(css.getPropertyValue('--text'), dark ? '#e6e8ec' : '#16181d') });
+  }
 }
 
 function set(next: Partial<Appearance>) {
@@ -62,6 +70,7 @@ function set(next: Partial<Appearance>) {
 }
 
 export function initTheme() {
+  if ((window as unknown as { agentHub?: { desktop?: unknown } }).agentHub?.desktop) document.documentElement.classList.add('desktop');
   apply();
   media?.addEventListener('change', () => {
     if (state.mode === 'system') {

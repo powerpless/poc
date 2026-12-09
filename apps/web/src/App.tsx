@@ -30,6 +30,8 @@ import { DiagnosticsView } from './Diagnostics.tsx';
 import { Icon } from './Icon.tsx';
 import { Skeleton, Toast, ask } from './Feedback.tsx';
 import { useAppearance } from './theme.ts';
+import { Select } from './Select.tsx';
+import { AnimatePresence, motion } from 'motion/react';
 
 const AUTONOMY_INFO: Record<Autonomy, string> = {
   manual: 'Каждую задачу и каждое слияние / приёмку результата одобряете вы',
@@ -332,14 +334,14 @@ function ProfileSelect({ api, value, onChange, compact }: { api: Api; value: str
     api.get('/api/profiles').then(setList).catch(() => {});
   }, [api]);
   const select = (
-    <select value={value} onChange={(e) => onChange(e.target.value)} title="Профиль проекта">
+    <Select value={value} onChange={(e) => onChange(e.target.value)} title="Профиль проекта">
       <option value="">{compact ? 'Без профиля' : '— без профиля —'}</option>
       {list.map((p) => (
         <option key={p.id} value={p.id}>
           {compact ? p.name : `${p.name} (действующих правил: ${p.activeCount})`}
         </option>
       ))}
-    </select>
+    </Select>
   );
   if (compact) return select;
   return (
@@ -516,28 +518,28 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
       <div className="row">
         <label>
           Архитектор
-          <select value={f.architect} onChange={set('architect')}>
+          <Select value={f.architect} onChange={set('architect')}>
             <option value="codex">GPT (Codex)</option>
             <option value="claude">Claude</option>
-          </select>
+          </Select>
         </label>
         <label>
           Исполнитель
-          <select value={f.executor} onChange={set('executor')}>
+          <Select value={f.executor} onChange={set('executor')}>
             <option value="claude">Claude</option>
             <option value="codex">GPT (Codex)</option>
-          </select>
+          </Select>
         </label>
       </div>
       <label>
         Автономность
-        <select value={f.autonomy} onChange={set('autonomy')}>
+        <Select value={f.autonomy} onChange={set('autonomy')}>
           {AUTONOMY_LEVELS.map((a) => (
             <option key={a} value={a}>
               {a} — {AUTONOMY_INFO[a]}
             </option>
           ))}
-        </select>
+        </Select>
       </label>
       <div className="row">
         <label>
@@ -662,13 +664,13 @@ function ProjectView({
               }}
             />
           </label>
-          <select value={p.autonomy} onChange={(e) => act(() => api.patch(base, { autonomy: e.target.value }))} title={AUTONOMY_INFO[p.autonomy]}>
+          <Select value={p.autonomy} onChange={(e) => act(() => api.patch(base, { autonomy: e.target.value }))} title={AUTONOMY_INFO[p.autonomy]}>
             {AUTONOMY_LEVELS.map((a) => (
               <option key={a} value={a}>
                 {a}
               </option>
             ))}
-          </select>
+          </Select>
           {p.status === 'running' ? (
             <button className="with-icon" onClick={() => act(() => api.patch(base, { status: 'paused' }))}>
               <Icon name="pause" size={14} /> Пауза
@@ -972,8 +974,17 @@ function Chat({
         </button>
       </div>
       <div className="msgs">
+        <AnimatePresence initial={false} mode="popLayout">
         {messages.map((m) => (
-          <div key={m.id} className={`msg from-${m.from === HUMAN ? 'human' : m.from === 'system' ? 'system' : 'agent'}`}>
+          <motion.div
+            key={m.id}
+            layout="position"
+            initial={{ opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, scale: 0.97, transition: { duration: 0.15 } }}
+            transition={{ type: 'spring', stiffness: 420, damping: 34 }}
+            className={`msg from-${m.from === HUMAN ? 'human' : m.from === 'system' ? 'system' : 'agent'}`}
+          >
             <div className="meta">
               <strong>{labels[m.from] ?? m.from}</strong> → {m.to ? (labels[m.to] ?? m.to) : 'все'} · {new Date(m.createdAt).toLocaleTimeString()}
               {m.taskId && <span className="tag">{m.taskId}</span>}
@@ -983,19 +994,20 @@ function Chat({
             </div>
             <div className="body">{m.body}</div>
             {m.mediaId && <AudioPlayer src={mediaUrl(m.mediaId)} />}
-          </div>
+          </motion.div>
         ))}
+        </AnimatePresence>
         <div ref={end} />
       </div>
       <form className="composer" onSubmit={send}>
-        <select value={to} onChange={(e) => setTo(e.target.value)}>
+        <Select value={to} onChange={(e) => setTo(e.target.value)}>
           {agents.map((a) => (
             <option key={a} value={a}>
               → {labels[a] ?? a}
             </option>
           ))}
           <option value="">→ все</option>
-        </select>
+        </Select>
         <textarea
           rows={2}
           value={body}
@@ -1042,10 +1054,20 @@ function Tasks({
   return (
     <div className="tasks">
       {sorted.length === 0 && <div className="muted">Задач пока нет — архитектор создаст их после запуска.</div>}
+      <AnimatePresence initial={false} mode="popLayout">
       {sorted.map((t) => {
         const tr = reviews.filter((r) => r.taskId === t.id);
         return (
-        <details key={t.id} className={`task ${t.status}`} open={t.status === 'paused' || undefined}>
+        <motion.details
+          key={t.id}
+          layout="position"
+          initial={{ opacity: 0, y: 8 }}
+          animate={{ opacity: 1, y: 0 }}
+          exit={{ opacity: 0, scale: 0.97, transition: { duration: 0.15 } }}
+          transition={{ type: 'spring', stiffness: 420, damping: 36 }}
+          className={`task ${t.status}`}
+          open={t.status === 'paused' || undefined}
+        >
           <summary>
             <span className={`pill ${t.status}`}>{production && t.status === 'merge_pending' ? 'Ждёт приёмки' : STATUS_LABEL[t.status]}</span>
             <span className="title">{t.title}</span>
@@ -1136,9 +1158,10 @@ function Tasks({
               Отменить задачу
             </button>
           )}
-        </details>
+        </motion.details>
         );
       })}
+      </AnimatePresence>
       <form
         className="newtask"
         onSubmit={(e) => {

@@ -3,7 +3,7 @@
 //    tokens on first start, logs in automatically and starts the runner — no terminal, no npm, no manual tokens.
 //  - "Другой хаб": connects to a remote hub with an admin token and a runner token issued by that hub.
 //  The embedded runner drives the codex / claude CLIs logged in on THIS machine.
-import { app, BrowserWindow, clipboard, ipcMain, Menu, shell } from 'electron';
+import { app, BrowserWindow, clipboard, ipcMain, Menu, nativeTheme, shell } from 'electron';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes } from 'node:crypto';
 import { createWriteStream, existsSync, mkdirSync, readFileSync, writeFileSync, type WriteStream } from 'node:fs';
@@ -208,7 +208,40 @@ function startRunner(c: Config, hubUrl: string) {
 }
 
 const page = (title: string, body: string) =>
-  `data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype html><meta charset="utf-8"><title>${title}</title><style>body{margin:0;display:grid;place-items:center;min-height:100vh;font:15px system-ui,'Segoe UI',sans-serif;background:#0f1115;color:#e6e8ec}p{color:#8b93a1;max-width:560px;text-align:center}</style><div><h2>${title}</h2>${body}</div>`)}`;
+  `data:text/html;charset=utf-8,${encodeURIComponent(`<!doctype html><meta charset="utf-8"><title>${title}</title><style>body{margin:0;display:grid;place-items:center;min-height:100vh;font:15px system-ui,'Segoe UI',sans-serif;background:#0f1115;color:#e6e8ec}p{color:#8b93a1;max-width:560px;text-align:center}</style>${drag}<div><h2>${title}</h2>${body}</div>`)}`;
+
+// ------------------------------------------------------------------ window theme
+// The window has no system title bar: the page draws its own (36 px, draggable) and Windows draws only the
+// min / max / close buttons over it (titleBarOverlay), recoloured to match the app's light / dark theme.
+const TITLEBAR_H = 36;
+interface WinTheme {
+  dark: boolean;
+  bg: string;
+  fg: string;
+}
+const DARK: WinTheme = { dark: true, bg: '#171a21', fg: '#e6e8ec' };
+const LIGHT: WinTheme = { dark: false, bg: '#ffffff', fg: '#16181d' };
+const themeFile = () => join(app.getPath('userData'), 'window-theme.json');
+function loadWinTheme(): WinTheme {
+  try {
+    const t = JSON.parse(readFileSync(themeFile(), 'utf8'));
+    if (typeof t.dark === 'boolean' && /^#[0-9a-f]{6}$/i.test(t.bg) && /^#[0-9a-f]{6}$/i.test(t.fg)) return t;
+  } catch {
+    /* first start */
+  }
+  return nativeTheme.shouldUseDarkColors ? DARK : LIGHT;
+}
+function applyWinTheme(t: WinTheme) {
+  nativeTheme.themeSource = t.dark ? 'dark' : 'light';
+  if (!win || win.isDestroyed()) return;
+  win.setBackgroundColor(t.dark ? '#0f1115' : '#f6f7f9');
+  try {
+    win.setTitleBarOverlay({ color: t.bg, symbolColor: t.fg, height: TITLEBAR_H });
+  } catch {
+    /* platforms without an overlay */
+  }
+}
+const drag = `<div style="position:fixed;top:0;left:0;right:0;height:${TITLEBAR_H}px;-webkit-app-region:drag"></div>`;
 
 function showSettings() {
   void win?.loadFile(join(__dirname, '..', 'src', 'settings.html'));
@@ -245,10 +278,15 @@ async function connect(c: Config) {
 }
 
 function createWindow() {
+  const theme = loadWinTheme();
+  nativeTheme.themeSource = theme.dark ? 'dark' : 'light';
   win = new BrowserWindow({
     width: 1400,
     height: 900,
     title: 'Agent Hub',
+    backgroundColor: theme.dark ? '#0f1115' : '#f6f7f9',
+    titleBarStyle: 'hidden',
+    titleBarOverlay: { color: theme.bg, symbolColor: theme.fg, height: TITLEBAR_H },
     webPreferences: { preload: join(__dirname, 'preload.cjs'), contextIsolation: true, sandbox: true, plugins: true /* built-in PDF viewer for artifacts */ },
   });
   win.on('closed', () => {
@@ -300,6 +338,31 @@ ipcMain.handle('token:copy', () => {
   return !!c?.token;
 });
 ipcMain.handle('logs:open', () => shell.openPath(logDir()));
+// The page reports its theme so the window buttons / background follow it.
+ipcMain.on('window:theme', (_e, t: unknown) => {
+  const v = t as Partial<WinTheme>;
+  if (typeof v?.dark !== 'boolean' || !/^#[0-9a-f]{6}$/i.test(String(v.bg)) || !/^#[0-9a-f]{6}$/i.test(String(v.fg))) return;
+  const theme = { dark: v.dark, bg: String(v.bg), fg: String(v.fg) };
+  applyWinTheme(theme);
+  try {
+    writeFileSync(themeFile(), JSON.stringify(theme));
+  } catch {
+    /* not critical */
+  }
+});
+// Former menu items, now in the app's own title bar menu.
+ipcMain.handle('app:action', (_e, action: string) => {
+  const c = loadConfig();
+  if (action === 'settings') showSettings();
+  else if (action === 'hub' && c) void connect(c).catch(() => showSettings());
+  else if (action === 'browser') {
+    const url = c?.mode === 'remote' ? c.hubUrl : localHub.url;
+    if (url) void shell.openExternal(url);
+  } else if (action === 'logs') void shell.openPath(logDir());
+  else if (action === 'reload') win?.webContents.reload();
+  else if (action === 'devtools') win?.webContents.toggleDevTools();
+  else if (action === 'quit') app.quit();
+});
 ipcMain.handle('runner:log', () => runnerLog);
 
 Menu.setApplicationMenu(

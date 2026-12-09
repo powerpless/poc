@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react';
 import { ARTIFACT_TYPES, type Artifact, type ArtifactType, type Task } from '@agent-hub/shared';
 import type { Api } from './api.ts';
 import { ArtifactLink } from './ArtifactViewer.tsx';
+import { Select } from './Select.tsx';
 
 export const TYPE_LABEL: Record<ArtifactType, string> = {
   TEXT: 'Текст',
@@ -59,14 +60,14 @@ export function ArtifactsPanel({
     <div className="artifacts">
       <label className="artifact-filter">
         <span className="muted small">Тип</span>
-        <select value={type} onChange={(e) => setType(e.target.value as ArtifactType | '')}>
+        <Select value={type} onChange={(e) => setType(e.target.value as ArtifactType | '')}>
           <option value="">Все ({artifacts.length})</option>
           {ARTIFACT_TYPES.filter((t) => counts[t]).map((t) => (
             <option key={t} value={t}>
               {TYPE_LABEL[t]} ({counts[t]})
             </option>
           ))}
-        </select>
+        </Select>
       </label>
       {shown.map((a) => {
         const latest = a.versions?.[0];

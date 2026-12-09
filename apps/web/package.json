@@ -9,8 +9,13 @@
   },
   "dependencies": {
     "@agent-hub/shared": "*",
+    "@fontsource-variable/inter": "^5.3.1",
+    "@radix-ui/react-dropdown-menu": "^2.2.4",
+    "@radix-ui/react-select": "^2.4.4",
     "dompurify": "^3.5.1",
+    "lucide-react": "^1.89.0",
     "marked": "^16.4.2",
+    "motion": "^15.0.2",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   },

@@ -6,6 +6,7 @@ import type { Api } from './api.ts';
 import { TYPE_LABEL, fmtSize } from './Artifacts.tsx';
 import { MARKDOWN_PURIFY, diffLines, diffStats, isAllowedImageSrc, isTextKind, jsonTokens, viewKind, type ViewKind } from './viewer-utils.ts';
 import { Icon } from './Icon.tsx';
+import { Select } from './Select.tsx';
 
 // ----------------------------------------------------------------- opening
 
@@ -221,7 +222,7 @@ export function ArtifactViewer({
             {isTextKind(kind) && versions.length > 1 && (
               <label className="small">
                 Сравнить с{' '}
-                <select value={compare ?? ''} onChange={(e) => setCompare(e.target.value ? Number(e.target.value) : null)}>
+                <Select value={compare ?? ''} onChange={(e) => setCompare(e.target.value ? Number(e.target.value) : null)}>
                   <option value="">— без сравнения —</option>
                   {versions
                     .filter((x) => x.version !== v.version)
@@ -230,7 +231,7 @@ export function ArtifactViewer({
                         v{x.version}
                       </option>
                     ))}
-                </select>
+                </Select>
               </label>
             )}
           </div>

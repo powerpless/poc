@@ -3,6 +3,7 @@ import { NameButton } from './NameButton.tsx';
 import type { Api } from './api.ts';
 import { fmtSize } from './Artifacts.tsx';
 import { Skeleton, ask } from './Feedback.tsx';
+import { Select } from './Select.tsx';
 
 const mb = (n: number | null | undefined) => (n == null ? '—' : n >= 1024 ? `${(n / 1024).toFixed(1)} ГБ` : `${n} МБ`);
 const at = (s?: string | null) => (s ? new Date(s).toLocaleString() : '—');
@@ -401,10 +402,10 @@ export function ReliabilitySettings({ api, settings, onSaved }: { api: Api; sett
       <div className="row">
         <label>
           Платные операции
-          <select value={l.paidApproval} onChange={(e) => setL({ ...l, paidApproval: e.target.value })}>
+          <Select value={l.paidApproval} onChange={(e) => setL({ ...l, paidApproval: e.target.value })}>
             <option value="over_limit">согласование только сверх дневных лимитов</option>
             <option value="always">согласовывать каждую операцию</option>
-          </select>
+          </Select>
         </label>
         {num(l, setL, 'paidRunsPerDay', 'Платных запусков в день')}
         {num(l, setL, 'paidCharsPerDay', 'Символов ElevenLabs в день')}

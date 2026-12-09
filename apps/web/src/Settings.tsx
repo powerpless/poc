@@ -8,6 +8,7 @@ import type { Api } from './api.ts';
 import { Icon } from './Icon.tsx';
 import { Skeleton, ask } from './Feedback.tsx';
 import { ACCENTS, type ThemeMode, useAppearance } from './theme.ts';
+import { Select } from './Select.tsx';
 
 export interface SettingsData {
   settings: Settings;
@@ -262,13 +263,13 @@ function ProviderCard({
         </label>
         <label>
           Глубина рассуждений
-          <select value={form.effort} onChange={(e) => setForm({ ...form, effort: e.target.value })}>
+          <Select value={form.effort} onChange={(e) => setForm({ ...form, effort: e.target.value })}>
             {meta.efforts.map((x) => (
               <option key={x} value={x}>
                 {x || 'по умолчанию'}
               </option>
             ))}
-          </select>
+          </Select>
         </label>
       </div>
       {provider === 'codex' && (
@@ -431,7 +432,7 @@ function ElevenLabsCard({ api, el, onSaved }: { api: Api; el: ElevenLabsSettings
         <label>
           Голос по умолчанию
           {voices ? (
-            <select
+            <Select
               value={form.voiceId}
               onChange={(e) => {
                 const v = voices.find((x) => x.voiceId === e.target.value);
@@ -445,7 +446,7 @@ function ElevenLabsCard({ api, el, onSaved }: { api: Api; el: ElevenLabsSettings
                   {Object.values(v.labels).length ? ` · ${Object.values(v.labels).slice(0, 3).join(', ')}` : ''}
                 </option>
               ))}
-            </select>
+            </Select>
           ) : (
             <div className="inline">
               <input value={form.voiceName ? `${form.voiceName} (${form.voiceId})` : form.voiceId} readOnly placeholder="не выбран" />
@@ -470,13 +471,13 @@ function ElevenLabsCard({ api, el, onSaved }: { api: Api; el: ElevenLabsSettings
       <div className="row">
         <label>
           Формат файла
-          <select value={form.outputFormat} onChange={(e) => setForm({ ...form, outputFormat: e.target.value })}>
+          <Select value={form.outputFormat} onChange={(e) => setForm({ ...form, outputFormat: e.target.value })}>
             {ELEVENLABS_FORMATS.map((f) => (
               <option key={f} value={f}>
                 {f}
               </option>
             ))}
-          </select>
+          </Select>
           <span className="muted small">mp3 192 kbps — с тарифа Creator, WAV 44.1 кГц — с тарифа Pro.</span>
         </label>
         <label>

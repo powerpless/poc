@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { ModelOption } from '@agent-hub/shared';
+import { Select } from './Select.tsx';
 
 /** Model picker: list from the CLI on the runner machine + "other model…" for a manual id. '' = CLI default. */
 export function ModelSelect({ value, models, onChange, defaultLabel = 'По умолчанию (из CLI)' }: { value: string; models: ModelOption[]; onChange: (v: string) => void; defaultLabel?: string }) {
@@ -18,7 +19,7 @@ export function ModelSelect({ value, models, onChange, defaultLabel = 'По ум
     );
   }
   return (
-    <select
+    <Select
       value={models.some((m) => m.id === value) ? value : ''}
       onChange={(e) => {
         if (e.target.value === '__custom__') return setCustom(true);
@@ -33,6 +34,6 @@ export function ModelSelect({ value, models, onChange, defaultLabel = 'По ум
         </option>
       ))}
       <option value="__custom__">Другая модель…</option>
-    </select>
+    </Select>
   );
 }

@@ -4,6 +4,7 @@ import { KB_CATEGORIES, KB_STATUSES, type KbCategory, type KbEntry, type KbScope
 import type { Api } from './api.ts';
 import { fmtSize } from './Artifacts.tsx';
 import { Skeleton, Toast, ask, notify } from './Feedback.tsx';
+import { Select } from './Select.tsx';
 
 export const KB_CATEGORY_LABEL: Record<KbCategory, string> = {
   GUIDELINE: 'Руководство',
@@ -246,19 +247,19 @@ function KnowledgeTab({ api, profileId, entries, files, run }: { api: Api; profi
     <div className="kb">
       <div className="kb-toolbar">
         <input placeholder="Поиск" value={q} onChange={(e) => setQ(e.target.value)} />
-        <select value={category} onChange={(e) => setCategory(e.target.value as KbCategory | '')}>
+        <Select value={category} onChange={(e) => setCategory(e.target.value as KbCategory | '')}>
           <option value="">Все категории</option>
           {KB_CATEGORIES.map((c) => (
             <option key={c} value={c}>
               {KB_CATEGORY_LABEL[c]}
             </option>
           ))}
-        </select>
-        <select value={status} onChange={(e) => setStatus(e.target.value as any)}>
+        </Select>
+        <Select value={status} onChange={(e) => setStatus(e.target.value as any)}>
           <option value="">Любой статус</option>
           <option value="ACTIVE">Есть действующая версия</option>
           <option value="INACTIVE">Без действующей версии</option>
-        </select>
+        </Select>
         <button className="primary" onClick={() => setEditing('new')}>
           + Запись
         </button>
@@ -374,13 +375,13 @@ function EntryForm({ entry, onSubmit, onCancel }: { entry: KbEntry | null; onSub
         </label>
         <label>
           Категория
-          <select value={f.category} onChange={(e) => setF({ ...f, category: e.target.value as KbCategory })}>
+          <Select value={f.category} onChange={(e) => setF({ ...f, category: e.target.value as KbCategory })}>
             {KB_CATEGORIES.map((c) => (
               <option key={c} value={c}>
                 {KB_CATEGORY_LABEL[c]}
               </option>
             ))}
-          </select>
+          </Select>
         </label>
       </div>
       <label>
@@ -390,11 +391,11 @@ function EntryForm({ entry, onSubmit, onCancel }: { entry: KbEntry | null; onSub
       <div className="row">
         <label>
           Кому применяется
-          <select value={f.scope} onChange={(e) => setF({ ...f, scope: e.target.value as KbScope })}>
+          <Select value={f.scope} onChange={(e) => setF({ ...f, scope: e.target.value as KbScope })}>
             <option value="all">Обоим агентам</option>
             <option value="architect">Только архитектору</option>
             <option value="executor">Только исполнителю</option>
-          </select>
+          </Select>
         </label>
         <label>
           Теги (через запятую)
@@ -404,10 +405,10 @@ function EntryForm({ entry, onSubmit, onCancel }: { entry: KbEntry | null; onSub
       <div className="row">
         <label>
           Статус версии
-          <select value={f.status} onChange={(e) => setF({ ...f, status: e.target.value as KbStatus })}>
+          <Select value={f.status} onChange={(e) => setF({ ...f, status: e.target.value as KbStatus })}>
             <option value="ACTIVE">Действует (предыдущая действующая версия станет устаревшей)</option>
             <option value="DRAFT">Черновик (агенты не видят)</option>
-          </select>
+          </Select>
         </label>
         <label>
           Комментарий к версии
@@ -528,14 +529,14 @@ function FilesTab({ api, profileId, files, entries, run }: { api: Api; profileId
           </label>
           <label>
             Привязать к записи (необязательно)
-            <select value={entryId} onChange={(e) => setEntryId(e.target.value)}>
+            <Select value={entryId} onChange={(e) => setEntryId(e.target.value)}>
               <option value="">— без привязки —</option>
               {entries.map((e) => (
                 <option key={e.id} value={e.id}>
                   {(e.active ?? e.versions[0]).title}
                 </option>
               ))}
-            </select>
+            </Select>
           </label>
         </div>
         <label className="file-btn">
@@ -632,23 +633,23 @@ function ImportExportTab({ api, profile, run }: { api: Api; profile: Profile; ru
         <div className="row">
           <label>
             Категория по умолчанию
-            <select value={defaultCategory} onChange={(e) => setDefaultCategory(e.target.value as KbCategory)}>
+            <Select value={defaultCategory} onChange={(e) => setDefaultCategory(e.target.value as KbCategory)}>
               {KB_CATEGORIES.map((c) => (
                 <option key={c} value={c}>
                   {KB_CATEGORY_LABEL[c]}
                 </option>
               ))}
-            </select>
+            </Select>
           </label>
           <label>
             Статус по умолчанию
-            <select value={status} onChange={(e) => setStatus(e.target.value as KbStatus)}>
+            <Select value={status} onChange={(e) => setStatus(e.target.value as KbStatus)}>
               {KB_STATUSES.map((s) => (
                 <option key={s} value={s}>
                   {STATUS_LABEL[s]}
                 </option>
               ))}
-            </select>
+            </Select>
           </label>
         </div>
         <label className="file-btn">

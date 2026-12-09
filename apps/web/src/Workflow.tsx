@@ -6,6 +6,9 @@ import { TYPE_LABEL } from './Artifacts.tsx';
 import { ArtifactLink } from './ArtifactViewer.tsx';
 import { Icon } from './Icon.tsx';
 import { ask } from './Feedback.tsx';
+import { Select } from './Select.tsx';
+import { Reorder, useDragControls } from 'motion/react';
+import type React from 'react';
 
 export const STAGE_LABEL: Record<StageStatus, string> = {
   PENDING: 'Ожидает',
@@ -27,14 +30,14 @@ export function TemplateSelect({ api, value, onChange }: { api: Api; value: stri
     api.get<WorkflowTemplate[]>('/api/workflow-templates').then(setList).catch(() => {});
   }, [api]);
   return (
-    <select value={value} onChange={(e) => onChange(e.target.value)}>
+    <Select value={value} onChange={(e) => onChange(e.target.value)}>
       <option value="">— без workflow —</option>
       {list.map((t) => (
         <option key={t.id} value={t.id}>
           {t.name} · этапов {t.stages.length} · v{t.version}
         </option>
       ))}
-    </select>
+    </Select>
   );
 }
 
@@ -354,15 +357,24 @@ function TemplateEditor({
   const [autoRecoverStale, setAutoRecover] = useState(template.autoRecoverStale);
   const [open, setOpen] = useState<number | null>(null);
   const set = (i: number, patch: Partial<WorkflowStageDef>) => setStages(stages.map((s, j) => (j === i ? { ...s, ...patch } : s)));
-  const [drag, setDrag] = useState<{ from: number; over: number | null } | null>(null);
-  /** Move stage `from` to position `to`; inputs may only come from earlier stages, so later ones are dropped. */
+  // Stable ids for the rows (stage keys are editable, indexes change on reorder) — needed for drag animation.
+  const [uids, setUids] = useState<string[]>(() => stages.map(newUid));
+  const rowIds = uids.length === stages.length ? uids : stages.map((_, k) => uids[k] ?? newUid());
+  /** Apply a new order (given as row ids); inputs may only come from earlier stages, so later ones are dropped. */
+  const applyOrder = (order: string[]) => {
+    const next = order.map((id) => stages[rowIds.indexOf(id)]).filter(Boolean);
+    if (next.length !== stages.length) return;
+    const openId = open == null ? null : rowIds[open];
+    setUids(order);
+    setStages(next.map((st, k) => ({ ...st, inputStages: st.inputStages.filter((key) => next.slice(0, k).some((p) => p.key === key)) })));
+    setOpen(openId == null ? null : order.indexOf(openId));
+  };
   const reorder = (from: number, to: number) => {
     if (from === to || to < 0 || to >= stages.length) return;
-    const next = [...stages];
-    const [moved] = next.splice(from, 1);
-    next.splice(to, 0, moved);
-    setStages(next.map((st, k) => ({ ...st, inputStages: st.inputStages.filter((key) => next.slice(0, k).some((p) => p.key === key)) })));
-    setOpen(open === from ? to : open);
+    const order = [...rowIds];
+    const [moved] = order.splice(from, 1);
+    order.splice(to, 0, moved);
+    applyOrder(order);
   };
   const move = (i: number, d: -1 | 1) => {
     const j = i + d;
@@ -398,37 +410,13 @@ function TemplateEditor({
         автовосстановление: после утверждения исправленных входов зависимые устаревшие этапы перезапускаются автоматически, по порядку
       </label>
       <div className="small muted">Этапы выполняются по порядку. Предметные требования (стиль, формат, платформа) задавайте в профиле проекта.</div>
+      <Reorder.Group as="div" axis="y" values={rowIds} onReorder={applyOrder} className="stage-list">
       {stages.map((s, i) => (
-        <div
-          key={i}
-          className={`kb-entry ${open === i ? 'open' : ''} ${drag?.from === i ? 'dragging' : ''} ${drag && drag.over === i && drag.from !== i ? (drag.from < i ? 'drop-after' : 'drop-before') : ''}`}
-          onDragOver={(e) => {
-            if (!drag) return;
-            e.preventDefault();
-            e.dataTransfer.dropEffect = 'move';
-            if (drag.over !== i) setDrag({ ...drag, over: i });
-          }}
-          onDrop={(e) => {
-            e.preventDefault();
-            if (drag) reorder(drag.from, i);
-            setDrag(null);
-          }}
-        >
+        <DragRow key={rowIds[i]} value={rowIds[i]} className={`kb-entry ${open === i ? 'open' : ''}`}>
+          {(startDrag) => (
+          <>
           <div className="tpl-stage-head">
-            <span
-              className="drag-handle"
-              draggable
-              title="Перетащите, чтобы изменить порядок"
-              aria-hidden="true"
-              onDragStart={(e) => {
-                e.dataTransfer.effectAllowed = 'move';
-                e.dataTransfer.setData('text/plain', String(i));
-                const row = (e.currentTarget as HTMLElement).closest('.kb-entry');
-                if (row) e.dataTransfer.setDragImage(row, 24, 20);
-                setDrag({ from: i, over: null });
-              }}
-              onDragEnd={() => setDrag(null)}
-            >
+            <span className="drag-handle" title="Перетащите, чтобы изменить порядок" aria-hidden="true" onPointerDown={startDrag}>
               <Icon name="grip" />
             </span>
             <button className="artifact-head" onClick={() => setOpen(open === i ? null : i)}>
@@ -447,7 +435,7 @@ function TemplateEditor({
               <button className="icon-btn" title="Ниже" aria-label="Ниже" onClick={() => move(i, 1)} disabled={i === stages.length - 1}>
                 <Icon name="down" />
               </button>
-              <button className="icon-btn danger" title="Удалить этап" aria-label="Удалить этап" onClick={() => setStages(stages.filter((_, j) => j !== i))} disabled={stages.length === 1}>
+              <button className="icon-btn danger" title="Удалить этап" aria-label="Удалить этап" onClick={() => (setStages(stages.filter((_, j) => j !== i)), setUids(rowIds.filter((_, j) => j !== i)), setOpen(null))} disabled={stages.length === 1}>
                 <Icon name="trash" />
               </button>
             </span>
@@ -471,10 +459,10 @@ function TemplateEditor({
               <div className="row">
                 <label>
                   Ответственная роль
-                  <select value={s.role} onChange={(e) => set(i, { role: e.target.value as any, ...(e.target.value === 'architect' ? { requiresReview: false } : {}) })}>
+                  <Select value={s.role} onChange={(e) => set(i, { role: e.target.value as any, ...(e.target.value === 'architect' ? { requiresReview: false } : {}) })}>
                     <option value="executor">Исполнитель (задачи + ревью архитектора)</option>
                     <option value="architect">Архитектор (пишет результат сам)</option>
-                  </select>
+                  </Select>
                 </label>
                 <div className="field">
                   <span className="label">Входы — результаты этапов</span>
@@ -525,10 +513,13 @@ function TemplateEditor({
               </label>
             </div>
           )}
-        </div>
+          </>
+          )}
+        </DragRow>
       ))}
+      </Reorder.Group>
       <div className="actions">
-        <button className="small" onClick={() => (setStages([...stages, blankStage(stages.length)]), setOpen(stages.length))}>
+        <button className="small" onClick={() => (setStages([...stages, blankStage(stages.length)]), setUids([...rowIds, newUid()]), setOpen(stages.length))}>
           + Этап
         </button>
         <button className="primary" onClick={() => onSave({ name, description, autoRecoverStale, stages: stages.map((s) => ({ ...s, outputs: s.outputs.map((o) => o.trim()).filter(Boolean) })) })}>
@@ -536,5 +527,27 @@ function TemplateEditor({
         </button>
       </div>
     </div>
+  );
+}
+
+let uidSeq = 0;
+const newUid = () => `row-${++uidSeq}`;
+
+/** A stage row that is dragged only by its handle (the form inside stays usable). */
+function DragRow({ value, className, children }: { value: string; className: string; children: (startDrag: (e: React.PointerEvent) => void) => React.ReactNode }) {
+  const controls = useDragControls();
+  return (
+    <Reorder.Item
+      as="div"
+      value={value}
+      className={className}
+      dragListener={false}
+      dragControls={controls}
+      layout="position"
+      whileDrag={{ scale: 1.01, boxShadow: '0 12px 32px rgba(0,0,0,0.25)', zIndex: 5 }}
+      transition={{ type: 'spring', stiffness: 500, damping: 40 }}
+    >
+      {children((e) => controls.start(e))}
+    </Reorder.Item>
   );
 }
