@@ -403,7 +403,10 @@ try {
   await js(`[...document.querySelectorAll('.viewer .vrow .linklike')].find((b) => b.textContent === 'v1').click()`);
   await waitJs(`!window.vtext().includes('строка 4') && window.vtext().includes('строка 3')`, 'switched to v1');
   assert(await js(`return !!document.querySelector('.viewer') && document.querySelector('.viewer-title').textContent.includes('v1')`), 'switching versions without closing the viewer');
-  await js(`const s = document.querySelector('.viewer-side select'); s.value = '2'; s.dispatchEvent(new Event('change', { bubbles: true }));`);
+  // App-styled select (Radix): open the list, pick v2.
+  await js(`document.querySelector('.viewer-side .select-trigger').dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, button: 0, pointerType: 'mouse' }))`);
+  await waitJs(`[...document.querySelectorAll('.select-item')].some((o) => o.textContent.trim() === 'v2')`, 'compare list');
+  await js(`[...document.querySelectorAll('.select-item')].find((o) => o.textContent.trim() === 'v2').click()`);
   await waitJs(`!!document.querySelector('.viewer .diff')`, 'diff');
   const diff = await js(`return { add: document.querySelectorAll('.viewer .diff .dl.add').length, del: document.querySelectorAll('.viewer .diff .dl.del').length, txt: document.querySelector('.viewer .diff .dl.add').textContent }`);
   await shot('diff');
