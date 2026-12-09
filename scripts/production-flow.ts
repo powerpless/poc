@@ -152,7 +152,7 @@ try {
   const gpt = agents.find((a: any) => a.role === 'architect');
   const claude = agents.find((a: any) => a.role === 'executor');
   const ctx = (await tool(gpt.token, 'get_context')).text;
-  assert(ctx.includes('Project type: production') && ctx.includes(`Working directory (on the runner): ${workdir}`) && ctx.includes('read-only'), 'get_context: type, working directory, architect access');
+  assert(ctx.includes('Project type: production') && ctx.includes(`Working directory (on the runner): ${workdir}`) && ctx.includes('register_artifact') && ctx.includes('never modify the executor'), 'get_context: type, working directory, architect access');
   assert((await tool(claude.token, 'get_context')).text.includes('Your access: read and write'), 'get_context: executor access');
 
   // ---- lifecycle without git (auto mode)
@@ -223,7 +223,7 @@ try {
     });
   const arch = inv('gpt');
   assert(
-    arch.args.join(' ').includes('-s workspace-write') && !arch.args.includes('--add-dir') && arch.args.includes('approval_policy="never"') && arch.stdin.includes('Type: production') && arch.stdin.includes('create your own working files'),
+    arch.args.join(' ').includes('-s workspace-write') && !arch.args.includes('--add-dir') && arch.args.includes('approval_policy="never"') && arch.stdin.includes('Type: production') && arch.stdin.includes('create your own files'),
     'codex architect: writes confined to the workdir, no approval prompts + production protocol',
   );
   assert(arch.stdin.includes(PRODUCTION_RESPONSIBILITIES.architect) && !arch.stdin.includes('git diff'), 'architect: production default responsibilities, no git review');

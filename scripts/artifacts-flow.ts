@@ -115,7 +115,9 @@ try {
   const exeTools = (await mcp(claude, 'tools/list')).tools.map((t: any) => t.name);
   const archTools = (await mcp(gpt, 'tools/list')).tools.map((t: any) => t.name);
   assert(['register_artifact', 'create_artifact_version', 'list_artifacts', 'get_artifact'].every((t) => exeTools.includes(t)), 'executor has all artifact tools');
-  assert(archTools.includes('list_artifacts') && archTools.includes('get_artifact') && !archTools.includes('register_artifact') && !archTools.includes('create_artifact_version'), 'architect can only read artifacts');
+  assert(archTools.includes('list_artifacts') && archTools.includes('get_artifact'), 'architect reads artifacts');
+  const archReg = await tool(gpt, 'register_artifact', { path: 'docs/none.md', type: 'DOCUMENT' });
+  assert(archReg.isError && /only while the current workflow stage/.test(archReg.text), 'architect cannot register outside its own workflow stages (see test:architect-artifacts)');
 
   // ---- register
   mkdirSync(join(wd, 'docs'), { recursive: true });

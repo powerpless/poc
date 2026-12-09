@@ -137,13 +137,16 @@ function claude(i: InvocationInput, prompt: string): Invocation {
   return { command: 'claude', args, env: { ...conn.env, ...env }, unset: conn.unset, stdin: prompt, summarize: summarizeClaude };
 }
 
-/** Claude Code edits are limited to the working directory; the architect only gets read tools. */
+/** Claude Code edits are limited to the working directory; the architect gets read tools (production: plus edits inside the cwd). */
 function claudePermissions(autonomy: Autonomy, role: Role, mcp: string[], production = false): string[] {
   if (autonomy === 'bypass') return ['--dangerously-skip-permissions'];
   const readOnly = ['Read', 'Grep', 'Glob', 'Bash(git log:*)', 'Bash(git diff:*)', 'Bash(git show:*)', 'Bash(git status:*)'];
   if (role === 'architect') {
     // Only pre-approved tools run; anything else is denied without prompting.
-    return ['--permission-mode', 'dontAsk', '--allowedTools', ...mcp, ...readOnly];
+    // production: the architect may create / edit files inside the project's working directory (the cwd) for the
+    // workflow stages it produces itself — path-scoped rules, nothing outside the cwd; no shell commands.
+    const ownFiles = production ? ['Edit(./**)', 'Write(./**)'] : [];
+    return ['--permission-mode', 'dontAsk', '--allowedTools', ...mcp, ...readOnly, ...ownFiles];
   }
   // production: git is optional, so the executor may also initialise a repository when a task needs it.
   const git = ['Bash(git add:*)', 'Bash(git commit:*)', 'Bash(git merge:*)', ...(production ? ['Bash(git init:*)'] : [])];

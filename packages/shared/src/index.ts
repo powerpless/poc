@@ -376,6 +376,8 @@ export interface ArtifactVersion {
   projectId: string;
   version: number;
   taskId: string | null;
+  /** Workflow stage the version was produced for directly (architect-owned stages; tasks use taskId). */
+  stageId: string | null;
   author: string;
   /** Path of the source file in the project directory at registration time. */
   path: string;

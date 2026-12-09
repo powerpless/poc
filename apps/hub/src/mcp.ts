@@ -95,7 +95,7 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
             ? [
                 `Project type: production — shared working directory, deliverables are reviewed and accepted without git merge.`,
                 `Working directory (on the runner): ${s.project.repoPath || '(being prepared by the runner)'}`,
-                `Your access: ${me.role === 'architect' ? 'read-only (review the files, do not modify them)' : 'read and write'}`,
+                `Your access: ${me.role === 'architect' ? 'read; on workflow stages you produce yourself (role: architect) you may create files in the working directory and register them with register_artifact / create_artifact_version — never modify the executor’s deliverables' : 'read and write'}`,
               ].join('\n')
             : [
                 `Project type: development — git repository, your work happens in a worktree and is merged into ${s.project.baseBranch} after approval.`,
@@ -534,7 +534,7 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
         description:
           'Finish the CURRENT workflow stage. The backend accepts it only if the stage criteria hold (no open stage tasks, at least one accepted result, approving reviews when required). ' +
           "Then the stage either waits for the user's approval (bound to the stage's artifact versions) or completes and the next stage starts automatically. " +
-          'For stages the architect produces itself, pass the result in result_text. Offer options when the user should choose between variants.',
+          'For stages the architect produces itself: register the result files first (register_artifact / create_artifact_version — they become the stage outputs and must cover the required outputs), and/or pass a textual result in result_text. Offer options when the user should choose between variants.',
         inputSchema: {
           summary: z.string().min(1).max(5000).describe('What was produced and how the acceptance criteria are met'),
           result_text: z.string().max(50_000).optional().describe('The stage result itself (architect-produced stages)'),
@@ -669,13 +669,28 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
         }),
     );
 
-    if (!isArchitect) {
+    // Executors always; the architect only in production projects and only for the current workflow stage it
+    // produces itself (checked on every call — see architectStageId). Development projects: unchanged.
+    if (!isArchitect || project.kind === 'production') {
+      /**
+       * For the architect: the id of the current architect-owned stage the new version belongs to, or an error.
+       * Executors: null (their results are bound to tasks).
+       */
+      const architectStageId = (taskId?: string): string | null => {
+        if (agentRole() !== 'architect') return null;
+        if (project.kind !== 'production') throw new Error('the architect registers artifacts only in production projects');
+        if (taskId) throw new Error('the architect does not attach artifacts to tasks — tasks are the executor’s work; omit taskId');
+        const cur = store.workflow.architectStage(pid);
+        if (!cur) throw new Error('the architect may register artifacts only while the current workflow stage is one it produces itself (stage role: architect). Results of executor stages come from tasks.');
+        return cur.stage.id;
+      };
       server.registerTool(
         'register_artifact',
         {
           description:
             'Register a file from the working directory as a new artifact (version 1). The runner verifies the file is inside the project, computes SHA-256, keeps an immutable copy and uploads it to the hub. ' +
-            'Use the most specific type. If the file is already registered, use create_artifact_version instead.',
+            'Use the most specific type. If the file is already registered, use create_artifact_version instead. ' +
+            'Architect: only for the current workflow stage you produce yourself (role: architect); the version becomes that stage’s output (no taskId).',
           inputSchema: {
             path: z.string().min(1).max(500).describe('File path relative to the working directory'),
             type: typeEnum,
@@ -689,10 +704,11 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
           guard(async () => {
             const rel = normalizeProjectRelPath(path);
             if (!rel) throw new Error('path must be relative to the working directory, without ".."');
+            const stageId = architectStageId(taskId);
             if (taskId) store.getTask(pid, taskId);
             const file = await services.ingest(pid, rel);
-            const r = store.artifacts.register(pid, { name: name ?? file.path.split('/').pop()!, description, type, author: agent.name, taskId: taskId ?? null, note }, file);
-            return `Registered ${r.artifact.id} v1: ${file.path} (${kb(file.size)}, sha256 ${file.sha256}).`;
+            const r = store.artifacts.register(pid, { name: name ?? file.path.split('/').pop()!, description, type, author: agent.name, taskId: taskId ?? null, stageId, note }, file);
+            return `Registered ${r.artifact.id} v1: ${file.path} (${kb(file.size)}, sha256 ${file.sha256})${stageId ? ' as an output of the current stage' : ''}.`;
           }),
       );
 
@@ -701,7 +717,7 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
         {
           description:
             'Register the current content of an artifact\'s file as a new immutable version (previous versions are kept). Defaults to the artifact\'s current path; pass `path` if the file moved. ' +
-            'If the content did not change, no version is created.',
+            'If the content did not change, no version is created. Architect: only your own artifacts, only for the current stage you produce yourself.',
           inputSchema: {
             artifactId: z.string(),
             path: z.string().min(1).max(500).optional(),
@@ -715,12 +731,15 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
           guard(async () => {
             const a = store.artifacts.get(artifactId);
             if (a.projectId !== pid) throw new Error('artifact belongs to another project');
+            const stageId = architectStageId(taskId);
+            // The architect versions only what it created itself — the executor's deliverables are reviewed, not edited.
+            if (stageId && a.author !== agent.name) throw new Error(`artifact ${artifactId} was created by ${a.author} — the architect may only version its own artifacts; request changes instead`);
             const rel = path ? normalizeProjectRelPath(path) : a.path;
             if (!rel) throw new Error('path must be relative to the working directory, without ".."');
             if (taskId) store.getTask(pid, taskId);
             store.assertArtifactEditable(pid, artifactId);
             const file = await services.ingest(pid, rel);
-            const r = store.artifacts.addVersion(artifactId, { author: agent.name, taskId: taskId ?? null, note, name, description }, file);
+            const r = store.artifacts.addVersion(artifactId, { author: agent.name, taskId: taskId ?? null, stageId, note, name, description }, file);
             if (!r.unchanged) store.onArtifactVersionCreated(pid, artifactId, r.version.version);
             return r.unchanged
               ? `Unchanged: ${file.path} is identical to ${artifactId} v${r.version.version} — no new version created.`

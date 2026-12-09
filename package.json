@@ -37,7 +37,8 @@
     "test:reliability": "tsx scripts/reliability-flow.ts",
     "test:backup": "tsx scripts/backup-flow.ts",
     "test:soak": "tsx scripts/soak-flow.ts",
-    "test:codex-sandbox": "tsx scripts/codex-sandbox-flow.ts"
+    "test:codex-sandbox": "tsx scripts/codex-sandbox-flow.ts",
+    "test:architect-artifacts": "tsx scripts/architect-artifacts-flow.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

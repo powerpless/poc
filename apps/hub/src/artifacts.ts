@@ -24,6 +24,7 @@ const toVersion = (r: Row): ArtifactVersion => ({
   projectId: r.project_id,
   version: r.version,
   taskId: r.task_id ?? null,
+  stageId: r.stage_id ?? null,
   author: r.author,
   path: r.path,
   snapshotPath: r.snapshot_path,
@@ -54,6 +55,8 @@ export interface RegisterInput {
   type: ArtifactType;
   author: string;
   taskId?: string | null;
+  /** Architect-owned workflow stage this version is produced for. */
+  stageId?: string | null;
   note?: string;
 }
 
@@ -115,7 +118,7 @@ export class ArtifactRegistry {
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?)`,
         )
         .run(id, projectId, input.taskId ?? null, input.name, input.description ?? '', input.type, input.author, file.path, now());
-      this.insertVersion(id, projectId, 1, input.author, input.taskId ?? null, input.note ?? '', file);
+      this.insertVersion(id, projectId, 1, input.author, input.taskId ?? null, input.note ?? '', file, input.stageId ?? null);
       this.db.exec('COMMIT');
     } catch (e) {
       this.db.exec('ROLLBACK');
@@ -129,7 +132,7 @@ export class ArtifactRegistry {
   /** New immutable version from the current file. Unchanged content does not create a version. */
   addVersion(
     artifactId: string,
-    meta: { author: string; taskId?: string | null; note?: string; name?: string; description?: string },
+    meta: { author: string; taskId?: string | null; stageId?: string | null; note?: string; name?: string; description?: string },
     file: ArtifactIngestResult,
   ): { artifact: Artifact; version: ArtifactVersion; unchanged: boolean } {
     const a = this.get(artifactId);
@@ -142,7 +145,7 @@ export class ArtifactRegistry {
     const next = a.latestVersion + 1;
     this.db.exec('BEGIN');
     try {
-      this.insertVersion(a.id, a.projectId, next, meta.author, meta.taskId ?? null, meta.note ?? '', file);
+      this.insertVersion(a.id, a.projectId, next, meta.author, meta.taskId ?? null, meta.note ?? '', file, meta.stageId ?? null);
       if (meta.name) this.db.prepare('UPDATE artifacts SET name = ? WHERE id = ?').run(meta.name, a.id);
       if (meta.description !== undefined) this.db.prepare('UPDATE artifacts SET description = ? WHERE id = ?').run(meta.description, a.id);
       this.db.exec('COMMIT');
@@ -155,13 +158,13 @@ export class ArtifactRegistry {
     return { artifact, version: artifact.versions![0], unchanged: false };
   }
 
-  private insertVersion(artifactId: string, projectId: string, version: number, author: string, taskId: string | null, note: string, f: ArtifactIngestResult) {
+  private insertVersion(artifactId: string, projectId: string, version: number, author: string, taskId: string | null, note: string, f: ArtifactIngestResult, stageId: string | null = null) {
     this.db
       .prepare(
-        `INSERT INTO artifact_versions (id, artifact_id, project_id, version, task_id, author, path, snapshot_path, mime, size, sha256, note, stored_on_hub, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO artifact_versions (id, artifact_id, project_id, version, task_id, stage_id, author, path, snapshot_path, mime, size, sha256, note, stored_on_hub, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(newId('av'), artifactId, projectId, version, taskId, author, f.path, f.snapshotPath, f.mime, f.size, f.sha256, note, f.storedOnHub ? 1 : 0, now());
+      .run(newId('av'), artifactId, projectId, version, taskId, stageId, author, f.path, f.snapshotPath, f.mime, f.size, f.sha256, note, f.storedOnHub ? 1 : 0, now());
     this.db.prepare('UPDATE artifacts SET latest_version = ?, path = ? WHERE id = ?').run(version, f.path, artifactId);
   }
 

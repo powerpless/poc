@@ -46,8 +46,8 @@ assert.ok(a.args.includes('mcp_servers.hub.default_tools_approval_mode="approve"
 const b = inv('production', 'C:\\work\\project-b');
 assert.ok(!b.args.some((x) => x.includes('project-a')), 'another project never sees project-a');
 ok('writable root = the project\'s own working directory (-C); other projects\' directories are not added');
-assert.match(a.stdin, /create your own working files/);
-assert.doesNotMatch(inv('development', 'C:\w').stdin, /create your own working files/);
+assert.match(a.stdin, /create your own files/);
+assert.doesNotMatch(inv('development', 'C:\w').stdin, /create your own files/);
 ok('prompt: production Codex architect may create working files (not in development)');
 
 // ---------------------------------------------------------------- Windows sandbox detection

@@ -829,6 +829,18 @@ export class Store {
     let requiredChanges = (input.requiredChanges ?? []).map((x) => x.trim()).filter(Boolean);
     if (decision === 'CHANGES_REQUESTED' && !requiredChanges.length) requiredChanges = [assessment];
     if (decision === 'APPROVED' && p.kind === 'production') {
+      // Nobody is an independent reviewer of their own result: versions authored by the reviewer (e.g. files the
+      // architect produced for its own stage and an executor submitted unchanged) cannot be approved by them.
+      const own = t.artifactVersions.filter((r) => {
+        try {
+          return this.artifacts.get(r.artifactId).versions!.find((v) => v.version === r.version)?.author === reviewer;
+        } catch {
+          return false;
+        }
+      });
+      if (own.length) {
+        throw new HubError(`cannot approve: ${own.map((r) => `${r.path ?? r.artifactId} v${r.version}`).join(', ')} was produced by you — you cannot be the independent reviewer of your own result. Request changes (the executor creates its own version) or leave the decision to the human.`, 403);
+      }
       const stale = this.staleRefs(t);
       if (stale.length) throw new HubError(`cannot approve: the artifacts changed after submission (${stale.join('; ')}). An approval only covers the reviewed versions.`, 409);
     }

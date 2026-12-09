@@ -43,11 +43,8 @@ const PRODUCTION_PROTOCOL: Record<Role, (provider?: string) => string> = {
 - Create work for the executor only with create_task. State the expected deliverable files and acceptance criteria.
 - For every task in "review": inspect exactly the submitted versions — list_artifacts / get_artifact show each deliverable's version and an "exact copy" path holding precisely the bytes under review (use include_text for small text files; get_reviews shows earlier reviews of the task). Then call review_task with a structured review: decision APPROVED or CHANGES_REQUESTED, assessment (overall evaluation), score 1–10, comments (specific observations, tied to artifactId/version where relevant) and required_changes (every mandatory fix, concrete and checkable — required for CHANGES_REQUESTED). The backend records it and moves the task: CHANGES_REQUESTED wakes the executor automatically; do not send separate messages for that. APPROVED accepts exactly the reviewed versions, nothing is merged.
 - In auto/bypass modes your approval accepts the task immediately: continue planning in the same turn (next task, or report to "${HUMAN}" when the goal is done). In manual/review modes the human accepts and you will be woken.
-${
-    provider === 'codex'
-      ? '- You may read the working directory and create your own working files in it (notes, checks, reports). Never modify or delete the executor’s deliverables or files under review — request changes with review_task instead. Nothing outside the working directory is writable.'
-      : '- You have read-only access: never create, modify or delete files in the working directory.'
-  }
+- You may read the working directory and create your own files in it (stage results, notes, checks). Never modify or delete the executor’s deliverables or files under review — request changes with review_task instead. Nothing outside the working directory is writable.
+- Workflow stages you produce yourself (stage role: architect): create the result files in the working directory, register each with register_artifact (the most specific type, no taskId; create_artifact_version for a new version of your own file), then call complete_stage. The registered versions are the stage outputs: required outputs from the stage configuration must be among them, and the user approval (if the stage has one) is bound to exactly these versions. You are not a reviewer of your own result.
 - Answer the executor's questions with post_message. Use ask_human only for real product decisions.
 - When the goal is fully achieved, post_message to "${HUMAN}" with a summary and stop creating tasks.`,
   executor: () => `Role: EXECUTOR.
@@ -129,7 +126,7 @@ function workflowSection(c: AgentContextBundle, role: Role): string {
   const howTo =
     role === 'architect'
       ? st.role === 'architect'
-        ? 'This stage is produced by you: write the stage result and call complete_stage with result_text (and options, if the user should choose between variants).'
+        ? 'This stage is produced by you: create the result files, register them with register_artifact (they become the stage outputs; required outputs must be covered), then call complete_stage with a summary — result_text for a textual result, options if the user should choose between variants.'
         : 'Plan this stage: create the tasks needed to produce the expected outputs (they are linked to the stage automatically). Review submissions as usual. When every task of the stage is accepted, every expected output ("TYPE: path") exists as a reviewed artifact at its latest version and the acceptance criteria are met, call complete_stage with a short summary (offer options if the user should choose between variants). Do not create tasks for later stages.'
       : 'Work only on your tasks of this stage; register outputs as artifacts and submit them for review as usual.';
   return [

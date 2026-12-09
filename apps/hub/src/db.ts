@@ -321,6 +321,8 @@ function migrate(db: DatabaseSync) {
   add('projects', 'repo_url', "TEXT NOT NULL DEFAULT ''");
   add('projects', 'auto_push', 'INTEGER NOT NULL DEFAULT 0');
   add('messages', 'media_id', 'TEXT');
+  // Artifact versions produced directly for an architect-owned workflow stage (no task).
+  add('artifact_versions', 'stage_id', 'TEXT');
   // Editable agent settings. responsibilities NULL = role default; default_role backfilled from role.
   add('agents', 'display_name', "TEXT NOT NULL DEFAULT ''");
   add('agents', 'responsibilities', 'TEXT');

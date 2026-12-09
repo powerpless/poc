@@ -342,6 +342,24 @@ export class WorkflowEngine {
     return this.store.listTasks(stage.projectId).filter((t) => t.stageId === stage.id);
   }
 
+  private versionCreatedAt(r: ArtifactRef): string {
+    const row = this.db.prepare('SELECT created_at FROM artifact_versions WHERE artifact_id = ? AND version = ?').get(r.artifactId, r.version) as { created_at: string } | undefined;
+    return row?.created_at ?? '';
+  }
+
+  /**
+   * The current stage if the architect itself produces it (role: architect) and it is in progress — the only
+   * time the architect may register artifacts (they become the stage outputs). Otherwise null.
+   */
+  architectStage(projectId: string): { stage: WorkflowStage; def: WorkflowStageDef } | null {
+    const s = this.activeState(projectId);
+    if (!s || s.run.status !== 'RUNNING') return null;
+    const cur = s.stages[s.run.currentIndex];
+    if (!cur || !ACTIVE_STAGE.includes(cur.status)) return null;
+    const def = s.run.stages[cur.index];
+    return def.role === 'architect' ? { stage: cur, def } : null;
+  }
+
   /** The current stage new tasks belong to; throws while the workflow waits / is paused. */
   stageForNewTask(projectId: string): string | null {
     const s = this.activeState(projectId);
@@ -435,10 +453,26 @@ export class WorkflowEngine {
    * Finished tasks alone are not enough: the inputs must be approved and current, every required output
    * of the stage configuration must be present as a reviewed artifact at its latest version.
    */
-  private readiness(stage: WorkflowStage, def: WorkflowStageDef): string | null {
+  private readiness(stage: WorkflowStage, def: WorkflowStageDef, resultText = ''): string | null {
     const inputProblem = this.inputsProblem(stage, def);
     if (inputProblem) return inputProblem;
-    if (def.role === 'architect') return null;
+    if (def.role === 'architect') {
+      // Architect-owned stage: no tasks and no agent review (nobody reviews their own result) — the outputs are
+      // the artifact versions the architect registered for this stage; the user gate (if any) checks them.
+      const outputs = this.stageOutputs(stage);
+      for (const r of outputs) {
+        let latest = 0;
+        try {
+          latest = this.store.artifacts.get(r.artifactId).latestVersion;
+        } catch {
+          return `output artifact ${r.artifactId} no longer exists`;
+        }
+        if (latest !== r.version) return `output ${r.path ?? r.artifactId}: v${r.version} was registered for this stage, but v${latest} exists — register the current file for this stage with create_artifact_version`;
+      }
+      const missing = this.missingOutputs(def, outputs, resultText);
+      if (missing.length) return `required outputs missing (from the stage configuration): ${missing.join('; ')} — create the files in the working directory and register them with register_artifact`;
+      return null;
+    }
     const tasks = this.stageTasks(stage);
     const open = tasks.filter((t) => OPEN_TASK.includes(t.status));
     if (open.length) return `open tasks: ${open.map((t) => `${t.id} [${t.status}]`).join(', ')}`;
@@ -495,7 +529,7 @@ export class WorkflowEngine {
    * A path must match an accepted output (… or * = any suffix); a type-only line needs an output of
    * one of the types. Lines marked "(optional)" / "(необязательно)" and free-text lines are not enforced.
    */
-  private missingOutputs(def: WorkflowStageDef, outputs: ArtifactRef[]): string[] {
+  private missingOutputs(def: WorkflowStageDef, outputs: ArtifactRef[], resultText = ''): string[] {
     const missing: string[] = [];
     const typed = outputs.map((r) => {
       let type = '';
@@ -506,6 +540,8 @@ export class WorkflowEngine {
     });
     for (const line of def.outputs) {
       if (/\((optional|необязательно)\)/i.test(line)) continue;
+      // Architect stages: an output declared as "(stage result text)" is the result_text itself (older templates).
+      if (def.role === 'architect' && /\((текст результата этапа|stage result text)\)/i.test(line) && resultText.trim()) continue;
       const m = line.match(/^\s*([A-Z_]+(?:\s*\/\s*[A-Z_]+)*)\s*:\s*(.*)$/);
       if (!m) continue; // free text — informational
       const types = m[1].split('/').map((x) => x.trim()).filter((x) => (ARTIFACT_TYPE_SET as Set<string>).has(x));
@@ -529,6 +565,14 @@ export class WorkflowEngine {
    */
   private stageOutputs(stage: WorkflowStage): ArtifactRef[] {
     const best = new Map<string, ArtifactRef>();
+    if (this.defOf(stage).role === 'architect') {
+      // Versions the architect registered directly for this stage (any attempt; the latest per artifact).
+      const rows = this.db
+        .prepare('SELECT v.artifact_id, v.version, v.path, v.sha256, a.name FROM artifact_versions v JOIN artifacts a ON a.id = v.artifact_id WHERE v.stage_id = ? ORDER BY v.version')
+        .all(stage.id) as { artifact_id: string; version: number; path: string; sha256: string; name: string }[];
+      for (const r of rows) best.set(r.artifact_id, { artifactId: r.artifact_id, version: r.version, name: r.name, path: r.path, sha256: r.sha256 });
+      return [...best.values()];
+    }
     for (const t of this.stageTasks(stage)) {
       if (t.status !== 'done') continue;
       if (stage.attempt > 1 && stage.startedAt && t.updatedAt < stage.startedAt) continue;
@@ -549,8 +593,13 @@ export class WorkflowEngine {
     const st = s.stages[s.run.currentIndex];
     if (!st || !ACTIVE_STAGE.includes(st.status)) throw new HubError(`the current stage is ${st?.status} — nothing to complete (already completed or waiting)`, 409);
     const def = s.run.stages[st.index];
-    if (def.role === 'architect' && (input.resultText ?? '').trim().length < 20) throw new HubError('this stage is produced by the architect: pass the stage result in result_text');
-    const problem = this.readiness(st, def);
+    if (def.role === 'architect' && !this.stageOutputs(st).length && (input.resultText ?? '').trim().length < 20) {
+      throw new HubError('this stage is produced by the architect: register the result files with register_artifact, or pass the stage result in result_text');
+    }
+    if (def.role === 'architect' && st.attempt > 1 && st.startedAt && !(input.resultText ?? '').trim() && !this.stageOutputs(st).some((r) => this.versionCreatedAt(r) >= st.startedAt!)) {
+      throw new HubError(`the stage was restarted (attempt ${st.attempt}${st.comment ? `, user comment: ${st.comment}` : ''}) — register updated files (create_artifact_version) or describe the changes in result_text`);
+    }
+    const problem = this.readiness(st, def, input.resultText ?? '');
     if (problem) throw new HubError(`stage "${def.name}" is not ready: ${problem}`, 409);
     const outputs = this.stageOutputs(st);
     const options: StageOption[] = (input.options ?? []).map((o, i) => {
