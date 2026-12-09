@@ -242,6 +242,32 @@ try {
   assert(!cd.includes('Edit(./**)') && !cd.includes('Write(./**)'), 'claude development architect: still read-only');
   assert(inv('production', 'codex').includes('workspace-write') && inv('development', 'codex').includes('read-only'), 'codex: production workspace-write, development read-only (unchanged)');
 
+  console.log('\n  architect ends its turn without completing its stage');
+  // Turns are simulated through the runner API; the in-process runner is stopped so no real CLI starts.
+  runner.stop();
+  await until(async () => !(await api('GET', '/api/settings')).runner.online, 'runner offline', 20_000).catch(() => true);
+  const T3 = await api('POST', '/api/workflow-templates', { name: 'Nudge', stages: [{ key: 'n', name: 'Nudge stage', role: 'architect', outputs: ['DOCUMENT: n.md'], requiresReview: false, requiresApproval: false }] });
+  const p3 = (await api('POST', '/api/projects', { name: 'Arch Nudge', kind: 'production', autonomy: 'auto', workflowTemplateId: T3.id, goal: 'x' })).project;
+  const P3 = `/api/projects/${p3.id}`;
+  const arch3 = (await api('GET', P3)).agents.find((a: any) => a.role === 'architect').name;
+  await api('POST', `${P3}/workflow/start`);
+  await api('PATCH', P3, { status: 'running' });
+  const turn = async (reason: string) => {
+    const { run } = await api('POST', '/api/runner/runs', { projectId: p3.id, agent: arch3, reason });
+    await api('POST', `/api/runner/runs/${run.id}/finish`, { status: 'ok' });
+  };
+  const agentState = async () => (await api('GET', P3)).agents.find((a: any) => a.name === arch3).state;
+  await turn('workflow stage "Nudge stage" started');
+  assert((await agentState()) === 'queued', 'turn ended, stage still open → the architect is woken again');
+  await turn('workflow stage "Nudge stage" is yours and still open (required outputs missing)');
+  assert((await agentState()) === 'queued' && (await stageOf(p3.id, 'n')).status !== 'PAUSED', 'first reminder turn ended → reminded once more');
+  await turn('workflow stage "Nudge stage" is yours and still open (required outputs missing)');
+  const n = await stageOf(p3.id, 'n');
+  const st3 = await api('GET', P3);
+  assert(n.status === 'PAUSED' && st3.workflow.run.status === 'PAUSED' && /не завершив/.test(n.reason), 'after two reminders the stage is paused with a visible reason');
+  assert(st3.messages.some((m: any) => m.to === 'human' && m.body.includes('Nudge stage')), 'the human is told in the chat');
+  await api('PATCH', P3, { status: 'paused' });
+
   if (process.env.REAL_CLAUDE === '1') {
     const base = mkdtempSync(join(homedir(), 'claude-arch-'));
     const ws = join(base, 'ws');

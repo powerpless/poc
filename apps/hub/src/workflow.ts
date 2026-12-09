@@ -812,7 +812,8 @@ export class WorkflowEngine {
     const cur = s.stages[s.run.currentIndex];
     if (!cur || !ACTIVE_STAGE.includes(cur.status)) return;
     const def = s.run.stages[cur.index];
-    if (def.role === 'architect' || this.readiness(cur, def)) return;
+    if (def.role === 'architect') return this.afterArchitectTurn(projectId, agent, s.run, cur, def);
+    if (this.readiness(cur, def)) return;
     const arch = this.store.architectName(projectId);
     const nudges = Number(this.db.prepare("SELECT COUNT(*) AS n FROM runs WHERE project_id = ? AND agent = ? AND reason LIKE ? AND started_at >= ?").get(projectId, arch, `%stage "${def.name}": all tasks accepted%`, cur.startedAt ?? '')!.n);
     if (nudges >= 2) {
@@ -822,6 +823,27 @@ export class WorkflowEngine {
       return;
     }
     this.store.wake(projectId, arch, `workflow stage "${def.name}": all tasks accepted — check the acceptance criteria, then call complete_stage (or create the missing tasks)`);
+  }
+
+  /**
+   * The architect finished a normal turn but its own stage is still open (no complete_stage): without this the
+   * stage would silently stand still. Wake it with what is missing, at most twice per attempt; then pause the
+   * stage so the human sees why. Failed turns are handled by the reliability rules (retries / pauses).
+   */
+  private afterArchitectTurn(projectId: string, agent: string, run: WorkflowRun, cur: WorkflowStage, def: WorkflowStageDef) {
+    const arch = this.store.architectName(projectId);
+    if (agent !== arch || this.store.getAgent(projectId, arch).state !== 'idle') return;
+    const marker = `workflow stage "${def.name}" is yours and still open`;
+    const nudges = Number(this.db.prepare('SELECT COUNT(*) AS n FROM runs WHERE project_id = ? AND agent = ? AND reason LIKE ? AND started_at >= ?').get(projectId, arch, `%${marker}%`, cur.startedAt ?? '')!.n);
+    if (nudges >= 2) {
+      this.setStage(cur.id, { status: 'PAUSED', reason: 'архитектор несколько раз закончил ход, не завершив свой этап — посмотрите журнал хода (вкладка «Запуски») и возобновите' });
+      this.setRun(run.id, { status: 'PAUSED', reason: `этап «${def.name}» не завершён архитектором` });
+      this.store.postMessage(projectId, SYSTEM, HUMAN, `⏸ Этап «${def.name}»: архитектор закончил ход, но этап не завершил. Workflow на паузе — посмотрите журнал последнего хода.`, null, false);
+      this.changed(projectId);
+      return;
+    }
+    const problem = this.readiness(cur, def) ?? 'ready — call complete_stage';
+    this.store.wake(projectId, arch, `${marker} (${problem}). Produce the result files, register them with register_artifact, then call complete_stage; if something blocks you, explain it with ask_human instead of ending the turn silently.`);
   }
 
   /** Workflow part of an agent's context (the current stage, its inputs and progress). */

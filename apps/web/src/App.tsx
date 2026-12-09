@@ -32,6 +32,7 @@ import { Skeleton, Toast, ask } from './Feedback.tsx';
 import { useAppearance } from './theme.ts';
 import { Select } from './Select.tsx';
 import { AnimatePresence, motion } from 'motion/react';
+import { Activity } from './Activity.tsx';
 
 const AUTONOMY_INFO: Record<Autonomy, string> = {
   manual: 'Каждую задачу и каждое слияние / приёмку результата одобряете вы',
@@ -316,6 +317,7 @@ function Shell({ session, onLogout, onExpired }: { session: Session; onLogout: (
             act={act}
             onDelete={() => removeProject(state.project)}
             models={{ codex: settingsData?.runner.providers.codex?.models, claude: settingsData?.runner.providers.claude?.models }}
+            runnerOnline={settingsData ? settingsData.runner.online : true}
           />
         ) : (
           <div className="empty">Выберите проект слева или создайте новый.</div>
@@ -570,8 +572,10 @@ function ProjectView({
   act,
   onDelete,
   models,
+  runnerOnline = true,
 }: {
   api: Api;
+  runnerOnline?: boolean;
   state: ProjectState;
   act: (fn: () => Promise<unknown>) => void;
   onDelete: () => void;
@@ -758,6 +762,16 @@ function ProjectView({
           </div>
         ))}
       </div>
+      <Activity
+        agents={agents}
+        runs={runs}
+        tasks={tasks}
+        workflow={state.workflow ?? null}
+        projectRunning={p.status === 'running'}
+        labels={labels}
+        runnerOnline={runnerOnline}
+        onWake={(name) => act(() => api.post(`${base}/agents/${name}/wake`))}
+      />
       {editingAgent && (
         <AgentSettings
           api={api}
