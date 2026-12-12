@@ -227,6 +227,7 @@ function ExecRow({ api, e, project, open, onToggle, onChanged, refreshKey }: { a
 // ------------------------------------------------------------- registry
 
 const NEW_TOOL = {
+  adapter: 'process',
   id: 'my_script',
   name: 'Мой скрипт',
   description: 'Что делает скрипт',
@@ -361,7 +362,8 @@ function ToolEditor({ initial, tool, isNew, onSave, onDelete }: { initial: Produ
     outputs: JSON.stringify(initial.outputs, null, 2),
   });
   const [err, setErr] = useState('');
-  const process = initial.adapter === 'process';
+  // Script tools (process adapter) have command / args / params / outputs; built-in adapters (ElevenLabs) do not.
+  const process = (initial.adapter ?? 'process') === 'process';
   const toggleRole = (r: 'architect' | 'executor') => setF({ ...f, roles: f.roles.includes(r) ? f.roles.filter((x) => x !== r) : [...f.roles, r] });
   const save = () => {
     setErr('');
