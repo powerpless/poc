@@ -86,6 +86,17 @@ export function WorkflowPanel({
   const responsible = agents.find((a) => a.role === curDef?.role);
   const pendingGate = approvals.find((a) => a.kind === 'stage' && a.status === 'pending');
   const sel = stages.find((s) => s.id === open) ?? null;
+  const latest = workflow.latestTemplateVersion ?? null;
+  const newer = latest != null && latest > run.templateVersion;
+  // Same conditions the hub checks: not started, no tasks, no artifacts.
+  const upgradeBlocker = run.status !== 'PENDING' ? 'workflow уже запущен — миграция запущенных workflow пока не поддерживается' : tasks.length ? 'в проекте уже есть задачи' : artifacts.length ? 'в проекте уже есть артефакты' : '';
+  const upgrade = async () => {
+    const ok = await ask(
+      `Обновить workflow «${run.templateName}» с v${run.templateVersion} до v${latest}?\n\nБудут заменены этапы, инструкции, зависимости, ожидаемые артефакты и критерии приёмки. Настройки проекта, рабочая папка, профиль, чат, агенты, политика согласований и автономность не меняются; файлы в рабочей папке не трогаются.`,
+      { title: 'Обновление workflow', confirmLabel: `Обновить до v${latest}`, danger: false },
+    );
+    if (ok) act(() => api.post(`${base}/upgrade`));
+  };
 
   return (
     <div className={`card workflow compact run-${run.status}`}>
@@ -94,8 +105,13 @@ export function WorkflowPanel({
           <strong>{run.templateName}</strong>
           <span className={`wf-run-pill ${run.status}`}>{RUN_LABEL[run.status]}</span>
           <span className="small muted">
-            этап {Math.min(run.currentIndex + 1, stages.length)}/{stages.length} · {done} готово
+            v{run.templateVersion} · этап {Math.min(run.currentIndex + 1, stages.length)}/{stages.length} · {done} готово
           </span>
+          {newer && (
+            <span className="wf-newer" title={upgradeBlocker ? `Обновить нельзя: ${upgradeBlocker}` : 'Обновить можно в меню «⋯»'}>
+              доступна v{latest}
+            </span>
+          )}
         </div>
         <div className="wf-steps" role="list" aria-label="Этапы workflow">
           {stages.map((s, i) => (
@@ -137,6 +153,18 @@ export function WorkflowPanel({
               </Menu.Trigger>
               <Menu.Portal>
                 <Menu.Content className="menu" align="end" sideOffset={4}>
+                  {newer && (
+                    <>
+                      <Menu.Item className="menu-item" disabled={!!upgradeBlocker} onSelect={upgrade}>
+                        <Icon name="refresh" size={15} />
+                        <span>
+                          Обновить workflow: v{run.templateVersion} → v{latest}
+                          {upgradeBlocker && <span className="menu-note">недоступно: {upgradeBlocker}</span>}
+                        </span>
+                      </Menu.Item>
+                      <Menu.Separator className="menu-sep" />
+                    </>
+                  )}
                   <Menu.CheckboxItem className="menu-item" checked={run.autoRecoverStale} onCheckedChange={(v) => act(() => api.post(`${base}/auto-recover`, { enabled: !!v }))}>
                     <span className="menu-check">{run.autoRecoverStale && <Icon name="check" size={14} />}</span>
                     Автоматически перепроверять устаревшие этапы

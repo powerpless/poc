@@ -43,6 +43,8 @@ export function registerWorkflowRoutes(api: FastifyInstance, store: Store) {
     const { templateId } = z.object({ templateId: z.string() }).parse(req.body);
     return wf.createRun((req.params as any).id, templateId);
   });
+  // Owner only (admin API; agent tokens work only for /mcp, which has no such tool).
+  api.post('/projects/:id/workflow/upgrade', async (req) => wf.upgrade((req.params as any).id));
   api.post('/projects/:id/workflow/auto-recover', async (req) => {
     const { enabled } = z.object({ enabled: z.boolean() }).parse(req.body);
     return wf.setAutoRecover((req.params as any).id, enabled);

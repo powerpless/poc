@@ -579,6 +579,8 @@ export interface WorkflowRun {
 export interface WorkflowState {
   run: WorkflowRun;
   stages: WorkflowStage[];
+  /** Current version of the template the run was created from (null: template deleted). */
+  latestTemplateVersion?: number | null;
 }
 
 /** Workflow part of an agent's turn context. */

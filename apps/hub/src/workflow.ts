@@ -194,7 +194,8 @@ export class WorkflowEngine {
     const r = this.db.prepare('SELECT * FROM workflow_runs WHERE project_id = ? ORDER BY created_at DESC LIMIT 1').get(projectId);
     if (!r) return null;
     const run = toRun(r);
-    return { run, stages: this.db.prepare('SELECT * FROM workflow_stages WHERE run_id = ? ORDER BY idx').all(run.id).map(toStage) };
+    const latest = this.db.prepare('SELECT version FROM workflow_templates WHERE id = ?').get(run.templateId) as { version: number } | undefined;
+    return { run, stages: this.db.prepare('SELECT * FROM workflow_stages WHERE run_id = ? ORDER BY idx').all(run.id).map(toStage), latestTemplateVersion: latest?.version ?? null };
   }
 
   private activeState(projectId: string): WorkflowState | null {
@@ -250,6 +251,45 @@ export class WorkflowEngine {
       this.db.exec('ROLLBACK');
       throw e;
     }
+    this.changed(projectId);
+    return this.state(projectId)!;
+  }
+
+  /**
+   * Owner: move a workflow that has not started yet to the latest version of its template — the frozen stage
+   * definitions (instructions, dependencies, expected outputs, acceptance criteria) are replaced, the stage rows
+   * re-created. Only while nothing depends on the old definitions: run PENDING, no tasks, no artifacts.
+   * Project settings, working directory, profile, chat, agents, approval policy and autonomy are not touched;
+   * no files are written. Running workflows are not migrated.
+   */
+  upgrade(projectId: string): WorkflowState {
+    const s = this.state(projectId);
+    if (!s) throw new HubError('the project has no workflow', 404);
+    if (s.run.status !== 'PENDING') throw new HubError(`workflow is ${s.run.status} — only a workflow that has not been started can be updated`, 409);
+    const t = this.getTemplate(s.run.templateId);
+    if (t.version <= s.run.templateVersion) throw new HubError(`the workflow already uses the latest template version (v${t.version})`, 409);
+    const tasks = this.store.listTasks(projectId).length;
+    if (tasks) throw new HubError(`the project already has tasks (${tasks}) — the workflow cannot be updated`, 409);
+    const artifacts = Number((this.db.prepare('SELECT COUNT(*) AS n FROM artifacts WHERE project_id = ?').get(projectId) as { n: number }).n);
+    if (artifacts) throw new HubError(`the project already has registered artifacts (${artifacts}) — the workflow cannot be updated`, 409);
+    const from = s.run.templateVersion;
+    this.db.exec('BEGIN');
+    try {
+      this.db
+        .prepare('UPDATE workflow_runs SET template_name = ?, template_version = ?, stages_snapshot = ?, auto_recover = ?, current_index = 0, reason = ?, updated_at = ? WHERE id = ?')
+        .run(t.name, t.version, JSON.stringify(t.stages), t.autoRecoverStale ? 1 : 0, '', now(), s.run.id);
+      this.db.prepare('DELETE FROM workflow_stages WHERE run_id = ?').run(s.run.id);
+      t.stages.forEach((st, i) =>
+        this.db
+          .prepare("INSERT INTO workflow_stages (id, run_id, project_id, idx, key, name, status, updated_at) VALUES (?, ?, ?, ?, ?, ?, 'PENDING', ?)")
+          .run(newId('wfs'), s.run.id, projectId, i, st.key, st.name, now()),
+      );
+      this.db.exec('COMMIT');
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+    this.store.postMessage(projectId, SYSTEM, HUMAN, `Workflow «${t.name}» обновлён владельцем: v${from} → v${t.version} (этапов: ${t.stages.length}). Файлы в рабочей папке не менялись.`, null, false);
     this.changed(projectId);
     return this.state(projectId)!;
   }

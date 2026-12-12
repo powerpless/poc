@@ -825,3 +825,8 @@ html.desktop .drawer-overlay { top: 36px; }
 .decision-row { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
 .decision-who { font-weight: 600; }
 .decision-who.auto { color: var(--accent); }
+
+/* workflow version */
+.wf-newer { font-size: 11px; padding: 1px 8px; border-radius: 99px; color: var(--accent); background: var(--accent-soft); white-space: nowrap; }
+.menu-item[data-disabled] { opacity: 0.55; cursor: default; }
+.menu-note { display: block; font-size: 11px; color: var(--muted); }
