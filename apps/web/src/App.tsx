@@ -12,6 +12,7 @@ import {
   type Provider,
   type Media,
   type Project,
+  type ApprovalPolicy,
   type ProjectState,
   type Run,
   type Task,
@@ -356,6 +357,12 @@ function ProfileSelect({ api, value, onChange, compact }: { api: Api; value: str
   );
 }
 
+const APPROVAL_POLICY_INFO: Record<ApprovalPolicy, string> = {
+  MANUAL: 'Точки согласования этапов закрывает владелец.',
+  AUTOMATIC:
+    'Точки согласования закрываются автоматически, когда этап выполнил все правила: задачи приняты, обязательное ревью пройдено, обязательные артефакты зарегистрированы. Решение привязывается к версиям и SHA-256 и помечается как автоматическое. Этапы с вариантами на выбор всё равно ждут владельца. Не зависит от режима автономности; лимиты платных операций действуют как обычно.',
+};
+
 function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: string) => void; onCancel: () => void }) {
   const [f, setF] = useState({
     name: '',
@@ -365,6 +372,7 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
     autoPush: false,
     baseBranch: 'main',
     autonomy: 'review' as Autonomy,
+    approvalPolicy: 'MANUAL' as ApprovalPolicy,
     profileId: '',
     workflowTemplateId: '',
     architect: 'codex',
@@ -383,6 +391,7 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
       const s = await api.post<ProjectState>('/api/projects', {
         ...f,
         kind,
+        approvalPolicy: kind === 'production' ? f.approvalPolicy : 'MANUAL',
         profileId: f.profileId || null,
         workflowTemplateId: f.workflowTemplateId || null,
         repoPath: source === 'local' ? f.repoPath.trim() : '',
@@ -534,6 +543,16 @@ function NewProject({ api, onCreated, onCancel }: { api: Api; onCreated: (id: st
           </Select>
         </label>
       </div>
+      {kind === 'production' && (
+        <label>
+          Согласование этапов workflow
+          <Select value={f.approvalPolicy} onChange={set('approvalPolicy')}>
+            <option value="MANUAL">Вручную — решает владелец</option>
+            <option value="AUTOMATIC">Автоматически — после выполнения всех правил этапа</option>
+          </Select>
+          <span className="muted small">{APPROVAL_POLICY_INFO[f.approvalPolicy]}</span>
+        </label>
+      )}
       <label>
         Автономность
         <Select value={f.autonomy} onChange={set('autonomy')}>
@@ -625,6 +644,11 @@ function ProjectView({
           <span className="meta-chip" title={AUTONOMY_INFO[p.autonomy]}>
             режим: {p.autonomy}
           </span>
+          {production && p.approvalPolicy === 'AUTOMATIC' && (
+            <span className="meta-chip auto" title={APPROVAL_POLICY_INFO.AUTOMATIC}>
+              согласование: авто
+            </span>
+          )}
           <span className="muted small phead-meta" title={p.repoPath || undefined}>
             {p.kind === 'production' ? p.repoPath || 'папка создаётся runner’ом…' : p.repoUrl || p.repoPath || 'репозиторий будет создан runner’ом'} · запусков {p.runCount}/{p.maxRuns}
           </span>
@@ -858,6 +882,18 @@ function ProjectSettingsDrawer({ api, project: p, act, onClose }: { api: Api; pr
           <span className="muted small">{AUTONOMY_INFO[p.autonomy]}</span>
         </label>
         {p.autonomy === 'bypass' && <div className="warn small">Режим bypass: агенты выполняют любые команды без песочницы.</div>}
+        {p.kind === 'production' && (
+          <label>
+            Согласование этапов workflow
+            <Select value={p.approvalPolicy} onChange={(e) => act(() => api.patch(base, { approvalPolicy: e.target.value }))}>
+              <option value="MANUAL">Вручную — решает владелец</option>
+              <option value="AUTOMATIC">Автоматически — после выполнения всех правил этапа</option>
+            </Select>
+            <span className="muted small">
+              {APPROVAL_POLICY_INFO[p.approvalPolicy]} Смена политики действует на новые решения: прошлые решения и уже ожидающие точки согласования не меняются.
+            </span>
+          </label>
+        )}
         <div className="row">
           <label>
             Циклов исправлений

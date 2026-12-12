@@ -45,8 +45,18 @@ export interface Project {
   maxTechRetries: number;
   /** A task running longer than this is paused for the user (0 = no limit). */
   maxTaskMinutes: number;
+  /**
+   * Production workflows: who closes stage approval gates. MANUAL — the owner (default); AUTOMATIC — the hub,
+   * once the stage meets every existing completion rule. Independent of autonomy and agent permissions.
+   */
+  approvalPolicy: ApprovalPolicy;
   createdAt: string;
 }
+
+export type ApprovalPolicy = 'MANUAL' | 'AUTOMATIC';
+export const APPROVAL_POLICIES: ApprovalPolicy[] = ['MANUAL', 'AUTOMATIC'];
+/** decidedBy of approvals closed by the AUTOMATIC policy (never the owner). */
+export const AUTOMATIC_DECIDER = 'policy:AUTOMATIC';
 
 export interface Agent {
   id: string;
@@ -202,6 +212,11 @@ export interface Approval {
   stageId: string | null;
   /** tool approvals (paid operations): the tool execution waiting for permission. */
   toolExecutionId?: string | null;
+  /** Who closed it: 'human', 'system' (superseded / cancelled by the hub) or AUTOMATIC_DECIDER; null for older records. */
+  decidedBy: string | null;
+  decidedAt: string | null;
+  /** Closed automatically by the project's approval policy (not by the owner). */
+  automatic: boolean;
   createdAt: string;
 }
 

@@ -363,6 +363,12 @@ function migrate(db: DatabaseSync) {
   add('agents', 'retry_at', 'TEXT');
   add('projects', 'max_tech_retries', 'INTEGER NOT NULL DEFAULT 3');
   add('projects', 'max_task_minutes', 'INTEGER NOT NULL DEFAULT 0');
+  // Stage approval policy (production workflows); existing projects keep manual approvals.
+  add('projects', 'approval_policy', "TEXT NOT NULL DEFAULT 'MANUAL'");
+  // Who / when closed an approval; automatic = closed by the AUTOMATIC policy, not by the owner.
+  add('approvals', 'decided_by', 'TEXT');
+  add('approvals', 'decided_at', 'TEXT');
+  add('approvals', 'automatic', 'INTEGER NOT NULL DEFAULT 0');
   add('tasks', 'started_at', 'TEXT');
   add('runs', 'failure', 'TEXT');
 }

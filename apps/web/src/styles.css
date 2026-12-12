@@ -818,3 +818,10 @@ html.desktop .drawer-overlay { top: 36px; }
 .msg .body.markdown-msg { white-space: normal; }
 .fold-btn { display: inline-block; background: none; border: 0; padding: 0; margin-top: 2px; color: var(--accent); font-size: 12px; cursor: pointer; }
 .fold-btn:not(:disabled):hover { background: none; text-decoration: underline; }
+
+/* approval policy */
+.meta-chip.auto { color: var(--accent); background: var(--accent-soft); }
+.decision-log { display: grid; gap: 3px; }
+.decision-row { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; }
+.decision-who { font-weight: 600; }
+.decision-who.auto { color: var(--accent); }

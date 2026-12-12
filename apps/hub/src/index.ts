@@ -239,6 +239,7 @@ app.register(async (api) => {
         autoPush: z.boolean().default(false),
         baseBranch: branchSchema.default('main'),
         autonomy: z.enum(AUTONOMY_LEVELS as [string, ...string[]]).default('review'),
+        approvalPolicy: z.enum(['MANUAL', 'AUTOMATIC']).default('MANUAL'),
         maxRuns: z.number().int().positive().optional(),
         maxIterations: z.number().int().min(0).max(20).optional(),
         maxTechRetries: z.number().int().min(0).max(20).optional(),
@@ -263,6 +264,8 @@ app.register(async (api) => {
         autoPush: z.boolean().optional(),
         baseBranch: branchSchema.optional(),
         autonomy: z.enum(AUTONOMY_LEVELS as [string, ...string[]]).optional(),
+        // Owner only: this route needs the admin session / token; agent tokens work only for /mcp.
+        approvalPolicy: z.enum(['MANUAL', 'AUTOMATIC']).optional(),
         status: z.enum(['running', 'paused']).optional(),
         maxRuns: z.number().int().positive().optional(),
         maxIterations: z.number().int().min(0).max(20).optional(),

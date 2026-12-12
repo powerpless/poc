@@ -167,7 +167,19 @@ export function WorkflowPanel({
         </span>
       </button>
       {run.reason && <div className="warn small">Причина остановки: {run.reason}</div>}
-      {sel && <StageDetail api={api} stage={sel} def={run.stages[sel.index]} tasks={tasks} reviews={reviews} artifacts={artifacts} approval={approvals.find((a) => a.stageId === sel.id && a.status === 'pending') ?? null} act={act} />}
+      {sel && (
+        <StageDetail
+          api={api}
+          stage={sel}
+          def={run.stages[sel.index]}
+          tasks={tasks}
+          reviews={reviews}
+          artifacts={artifacts}
+          approval={approvals.find((a) => a.stageId === sel.id && a.status === 'pending') ?? null}
+          decisions={approvals.filter((a) => a.stageId === sel.id && a.status !== 'pending')}
+          act={act}
+        />
+      )}
     </div>
   );
 }
@@ -180,6 +192,7 @@ function StageDetail({
   reviews,
   artifacts,
   approval,
+  decisions = [],
   act,
 }: {
   api: Api;
@@ -189,6 +202,8 @@ function StageDetail({
   reviews: Review[];
   artifacts: Artifact[];
   approval: Approval | null;
+  /** Closed approvals of this stage (history: who decided, which versions). */
+  decisions?: Approval[];
   act: (fn: () => Promise<unknown>) => void;
 }) {
   const [comment, setComment] = useState('');
@@ -241,6 +256,23 @@ function StageDetail({
       )}
       {stage.chosenOption && <div className="small">Выбран вариант: {stage.options.find((o) => o.key === stage.chosenOption)?.label}</div>}
       {stage.comment && <div className="small muted">Комментарий пользователя: {stage.comment}</div>}
+      {decisions.length > 0 && (
+        <div className="decision-log small">
+          <span className="muted">Решения по этапу:</span>
+          {decisions.map((d) => (
+            <div key={d.id} className={`decision-row ${d.automatic ? 'auto' : ''}`}>
+              <span className={`decision-who ${d.automatic ? 'auto' : ''}`}>{d.automatic ? 'автоматически (политика AUTOMATIC)' : d.decidedBy === 'human' ? 'владелец' : d.decidedBy === 'system' ? 'система' : 'автор не записан (решение до 0.3.4)'}</span>
+              <span>{{ approved: 'согласовано', rejected: 'отклонено', superseded: 'утратило силу', pending: 'ожидает' }[d.status]}</span>
+              {d.decidedAt && <span className="muted">{new Date(d.decidedAt).toLocaleString()}</span>}
+              {d.artifactVersions.length > 0 && (
+                <span className="muted" title={d.artifactVersions.map((r) => `${r.path ?? r.artifactId} v${r.version} sha256 ${r.sha256 ?? '?'}`).join('\n')}>
+                  · {d.artifactVersions.map((r) => `${r.path ?? r.artifactId} v${r.version}`).join(', ')}
+                </span>
+              )}
+            </div>
+          ))}
+        </div>
+      )}
 
       {stage.status === 'WAITING_APPROVAL' && (
         <div className="gate">

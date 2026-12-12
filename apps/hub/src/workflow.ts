@@ -342,6 +342,16 @@ export class WorkflowEngine {
     return this.store.listTasks(stage.projectId).filter((t) => t.stageId === stage.id);
   }
 
+  /** The refs with their SHA-256 filled in from the registry (approvals are bound to exact bytes). */
+  private withSha(refs: ArtifactRef[]): ArtifactRef[] {
+    return refs.map((r) => {
+      if (r.sha256) return r;
+      const row = this.db.prepare('SELECT sha256, path FROM artifact_versions WHERE artifact_id = ? AND version = ?').get(r.artifactId, r.version) as { sha256: string; path: string } | undefined;
+      if (!row) throw new HubError(`artifact ${r.artifactId} v${r.version} not found — cannot bind the approval`, 409);
+      return { ...r, sha256: row.sha256, path: r.path ?? row.path };
+    });
+  }
+
   private versionCreatedAt(r: ArtifactRef): string {
     const row = this.db.prepare('SELECT created_at FROM artifact_versions WHERE artifact_id = ? AND version = ?').get(r.artifactId, r.version) as { created_at: string } | undefined;
     return row?.created_at ?? '';
@@ -609,9 +619,36 @@ export class WorkflowEngine {
     const resultText = [input.resultText?.trim(), input.summary.trim()].filter(Boolean).join('\n\n');
     this.setStage(st.id, { result_text: resultText, output_versions: outputs, options, chosen_option: null });
 
+    // AUTOMATIC approval policy: the gate is closed by the hub — only here, after every rule above passed (inputs,
+    // tasks accepted, required reviews approved, required outputs registered and current). Variants to choose
+    // from are a decision for the owner, so a stage that offers options still waits for the owner.
+    if (def.requiresApproval && this.store.getProject(projectId).approvalPolicy === 'AUTOMATIC' && !options.length) {
+      const bound = this.withSha(outputs);
+      const files = bound.map((r) => `- ${r.path ?? r.name ?? r.artifactId}: ${r.artifactId} v${r.version} sha256 ${r.sha256}`).join('\n');
+      this.store.recordAutomaticApproval(
+        projectId,
+        agent,
+        `Stage ${st.index + 1}/${s.run.stages.length} "${def.name}": approved automatically (policy AUTOMATIC)`,
+        `${resultText}${files ? `\n\nOutputs:\n${files}` : ''}\n\nAcceptance criteria:\n${def.acceptanceCriteria || '(none)'}`,
+        bound,
+        st.id,
+      );
+      this.store.postMessage(
+        projectId,
+        SYSTEM,
+        HUMAN,
+        `✓ Этап «${def.name}» согласован автоматически (политика AUTOMATIC): все правила этапа выполнены${bound.length ? `; версии: ${bound.map((r) => `${r.path ?? r.artifactId} v${r.version}`).join(', ')}` : ''}.`,
+        null,
+        false,
+      );
+      this.finishStage(st, bound, null);
+      return this.state(projectId)!;
+    }
+
     if (def.requiresApproval) {
       this.setStage(st.id, { status: 'WAITING_APPROVAL', reason: 'ожидает согласования пользователя' });
-      const files = outputs.map((r) => `- ${r.path ?? r.name ?? r.artifactId}: ${r.artifactId} v${r.version}`).join('\n');
+      const boundOutputs = this.withSha(outputs);
+      const files = boundOutputs.map((r) => `- ${r.path ?? r.name ?? r.artifactId}: ${r.artifactId} v${r.version}`).join('\n');
       this.store.createApproval(
         projectId,
         'stage',
@@ -619,7 +656,7 @@ export class WorkflowEngine {
         null,
         `Stage ${st.index + 1}/${s.run.stages.length} "${def.name}": approve the result`,
         `${resultText}${files ? `\n\nOutputs:\n${files}` : ''}${options.length ? `\n\nOptions:\n${options.map((o) => `- ${o.label}${o.description ? `: ${o.description}` : ''}`).join('\n')}` : ''}\n\nAcceptance criteria:\n${def.acceptanceCriteria || '(none)'}`,
-        outputs,
+        boundOutputs,
         null,
         st.id,
       );
@@ -709,17 +746,17 @@ export class WorkflowEngine {
     return this.state(st.projectId)!;
   }
 
-  private closeStageApprovals(st: WorkflowStage, status: 'approved' | 'rejected' | 'superseded', response: string) {
+  private closeStageApprovals(st: WorkflowStage, status: 'approved' | 'rejected' | 'superseded', response: string, decidedBy: 'human' | 'system' = 'human') {
     const rows = this.db.prepare("SELECT id FROM approvals WHERE stage_id = ? AND status = 'pending'").all(st.id) as { id: string }[];
     for (const r of rows) {
-      this.db.prepare('UPDATE approvals SET status = ?, response = ? WHERE id = ?').run(status, response, r.id);
+      this.db.prepare('UPDATE approvals SET status = ?, response = ?, decided_by = ?, decided_at = ? WHERE id = ?').run(status, response, decidedBy, now(), r.id);
       this.store.notify({ type: 'approval.updated', projectId: st.projectId, approval: this.store.getApproval(r.id) });
     }
   }
 
   // ---------------------------------------------------------- staleness
   private markStale(st: WorkflowStage, reason: string) {
-    if (st.status === 'WAITING_APPROVAL') this.closeStageApprovals(st, 'superseded', reason);
+    if (st.status === 'WAITING_APPROVAL') this.closeStageApprovals(st, 'superseded', reason, 'system');
     this.setStage(st.id, { status: 'STALE', reason });
   }
 

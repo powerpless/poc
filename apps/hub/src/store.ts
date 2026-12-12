@@ -7,6 +7,8 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_ELEVENLABS_SETTINGS,
+  type ApprovalPolicy,
+  AUTOMATIC_DECIDER,
   DEFAULT_TOOL_LIMITS,
   DEFAULT_LIMITS,
   DEFAULT_BACKUP,
@@ -138,6 +140,7 @@ const toProject = (r: Row): Project => ({
   maxIterations: r.max_iterations,
   maxTechRetries: r.max_tech_retries ?? 3,
   maxTaskMinutes: r.max_task_minutes ?? 0,
+  approvalPolicy: r.approval_policy === 'AUTOMATIC' ? 'AUTOMATIC' : 'MANUAL',
   createdAt: r.created_at,
 });
 const toAgent = (r: Row): Agent => ({
@@ -232,6 +235,9 @@ const toApproval = (r: Row): Approval => ({
   stageId: r.stage_id ?? null,
   toolExecutionId: r.tool_execution_id ?? null,
   artifactVersions: parseRefs(r.artifact_versions),
+  decidedBy: r.decided_by ?? null,
+  decidedAt: r.decided_at ?? null,
+  automatic: !!r.automatic,
   createdAt: r.created_at,
 });
 const toRun = (r: Row): Run => ({
@@ -257,6 +263,7 @@ export interface CreateProjectInput {
   autoPush?: boolean;
   baseBranch?: string;
   autonomy?: Autonomy;
+  approvalPolicy?: ApprovalPolicy;
   maxRuns?: number;
   maxIterations?: number;
   architect?: { provider: Provider; name?: string; model?: string | null };
@@ -313,6 +320,7 @@ export class Store {
 
   createProject(input: CreateProjectInput): ProjectState {
     if (input.kind === 'production' && input.repoUrl) throw new HubError('production-проект не клонируется из git: укажите рабочую папку');
+    if (input.approvalPolicy === 'AUTOMATIC' && input.kind !== 'production') throw new HubError('approval policy AUTOMATIC applies to production workflows only');
     if (input.repoPath) this.assertDirIsolated(input.repoPath, null);
     if (input.profileId) this.kb.getProfile(input.profileId);
     if (input.workflowTemplateId) this.workflow.getTemplate(input.workflowTemplateId);
@@ -337,6 +345,7 @@ export class Store {
         input.maxIterations ?? 3,
         now(),
       );
+    if (input.approvalPolicy === 'AUTOMATIC') this.db.prepare("UPDATE projects SET approval_policy = 'AUTOMATIC' WHERE id = ?").run(id);
     const architect = input.architect ?? { provider: 'codex' };
     const executor = input.executor ?? { provider: 'claude' };
     this.addAgent(id, architect.name ?? defaultName(architect.provider), architect.provider, 'architect', architect.model ?? null);
@@ -350,9 +359,10 @@ export class Store {
 
   updateProject(
     id: string,
-    patch: Partial<Pick<Project, 'name' | 'goal' | 'profileId' | 'repoPath' | 'repoUrl' | 'autoPush' | 'baseBranch' | 'autonomy' | 'status' | 'maxRuns' | 'maxIterations' | 'maxTechRetries' | 'maxTaskMinutes'>>,
+    patch: Partial<Pick<Project, 'name' | 'goal' | 'profileId' | 'repoPath' | 'repoUrl' | 'autoPush' | 'baseBranch' | 'autonomy' | 'status' | 'maxRuns' | 'maxIterations' | 'maxTechRetries' | 'maxTaskMinutes' | 'approvalPolicy'>>,
   ): Project {
     const before = this.getProject(id);
+    if (patch.approvalPolicy === 'AUTOMATIC' && before.kind !== 'production') throw new HubError('approval policy AUTOMATIC applies to production workflows only');
     if (patch.repoPath) this.assertDirIsolated(patch.repoPath, id);
     if (patch.profileId) this.kb.getProfile(patch.profileId);
     const cols: Record<string, string> = {
@@ -369,10 +379,24 @@ export class Store {
       maxIterations: 'max_iterations',
       maxTechRetries: 'max_tech_retries',
       maxTaskMinutes: 'max_task_minutes',
+      approvalPolicy: 'approval_policy',
     };
     for (const [k, v] of Object.entries(patch)) {
       if (v === undefined || !cols[k]) continue;
       this.db.prepare(`UPDATE projects SET ${cols[k]} = ? WHERE id = ?`).run(typeof v === 'boolean' ? Number(v) : (v as any), id);
+    }
+    if (patch.approvalPolicy && patch.approvalPolicy !== before.approvalPolicy) {
+      // Only new decisions follow the new policy: earlier decisions and gates already waiting stay as they are.
+      this.postMessage(
+        id,
+        SYSTEM,
+        HUMAN,
+        patch.approvalPolicy === 'AUTOMATIC'
+          ? 'Политика согласований этапов изменена владельцем: MANUAL → AUTOMATIC. Новые точки согласования будут закрываться автоматически после выполнения всех правил этапа; уже ожидающие решения и прошлые решения не меняются.'
+          : 'Политика согласований этапов изменена владельцем: AUTOMATIC → MANUAL. Новые точки согласования ждут решения владельца; прошлые решения не меняются.',
+        null,
+        false,
+      );
     }
     // Resuming after hitting the run cap resets the counter.
     if (patch.status === 'running' && before.runCount >= before.maxRuns) {
@@ -943,7 +967,7 @@ export class Store {
       .prepare(`SELECT id FROM approvals WHERE project_id = ? AND task_id = ? AND status = 'pending'${kind ? ' AND kind = ?' : ''}`)
       .all(...(kind ? [projectId, taskId, kind] : [projectId, taskId])) as { id: string }[];
     for (const r of rows) {
-      this.db.prepare('UPDATE approvals SET status = ?, response = ? WHERE id = ?').run(status, response, r.id);
+      this.db.prepare("UPDATE approvals SET status = ?, response = ?, decided_by = 'system', decided_at = ? WHERE id = ?").run(status, response, now(), r.id);
       this.emit({ type: 'approval.updated', projectId, approval: this.getApproval(r.id) });
     }
   }
@@ -1040,6 +1064,24 @@ export class Store {
     return approval;
   }
 
+  /**
+   * A stage gate closed by the AUTOMATIC approval policy: recorded as an approval of the same kind, already
+   * approved, bound to the exact artifact versions (with SHA-256) — decided by the policy, never by the owner.
+   */
+  recordAutomaticApproval(projectId: string, requestedBy: string, title: string, details: string, artifactVersions: ArtifactRef[], stageId: string): Approval {
+    const id = shortId('ap');
+    const t = now();
+    this.db
+      .prepare(
+        `INSERT INTO approvals (id, project_id, kind, requested_by, task_id, title, details, status, response, artifact_versions, kb_version_id, stage_id, decided_by, decided_at, automatic, created_at)
+         VALUES (?, ?, 'stage', ?, NULL, ?, ?, 'approved', ?, ?, NULL, ?, ?, ?, 1, ?)`,
+      )
+      .run(id, projectId, requestedBy, title, details, 'согласовано автоматически: политика AUTOMATIC, все правила этапа выполнены', JSON.stringify(artifactVersions), stageId, AUTOMATIC_DECIDER, t, t);
+    const approval = this.getApproval(id);
+    this.emit({ type: 'approval.updated', projectId, approval });
+    return approval;
+  }
+
   getApproval(id: string): Approval {
     const r = this.db.prepare('SELECT * FROM approvals WHERE id = ?').get(id);
     if (!r) throw new HubError('approval not found', 404);
@@ -1054,13 +1096,13 @@ export class Store {
       const t = this.getTask(a.projectId, a.taskId);
       const stale = this.staleRefs(t);
       if (stale.length) {
-        this.db.prepare("UPDATE approvals SET status = 'superseded', response = ? WHERE id = ?").run(stale.join('; '), id);
+        this.db.prepare("UPDATE approvals SET status = 'superseded', response = ?, decided_by = 'system', decided_at = ? WHERE id = ?").run(stale.join('; '), now(), id);
         this.emit({ type: 'approval.updated', projectId: a.projectId, approval: this.getApproval(id) });
         this.patchTask(a.projectId, t.id, { status: 'in_progress' });
         throw new HubError(`approval superseded: the artifacts changed after review (${stale.join('; ')}) — the task must be resubmitted`, 409);
       }
     }
-    this.db.prepare('UPDATE approvals SET status = ?, response = ? WHERE id = ?').run(decision, response, id);
+    this.db.prepare("UPDATE approvals SET status = ?, response = ?, decided_by = 'human', decided_at = ? WHERE id = ?").run(decision, response, now(), id);
     const approval = this.getApproval(id);
     this.emit({ type: 'approval.updated', projectId: a.projectId, approval });
     const pid = a.projectId;
