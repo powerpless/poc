@@ -566,6 +566,18 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
     );
 
     server.registerTool(
+      'request_stage_return',
+      {
+        description:
+          'Ask to return the workflow to an EARLIER, completed stage because its result must be redone (e.g. the storyboard is wrong for the voiceover). ' +
+          'Give the stage (number, key or name) and a concrete reason. Under the MANUAL approval policy the owner decides; under AUTOMATIC it happens at once only when safe (nothing running, no owner decision pending or given by hand in that range, limited number of automatic returns per run) — otherwise the owner decides. ' +
+          'The stage is re-run, later stages are re-checked; files and versions are kept — reuse them, do not repeat paid operations.',
+        inputSchema: { stage: z.string().min(1).max(200).describe('Stage number, key or name'), reason: z.string().min(10).max(2000) },
+      },
+      ({ stage, reason }) => guard(() => store.workflow.requestReturn(pid, agent.name, stage, reason).message),
+    );
+
+    server.registerTool(
       'cancel_task',
       { description: 'Cancel a task that is no longer needed.', inputSchema: { taskId: z.string() } },
       ({ taskId }) => guard(() => `Task ${store.cancelTask(pid, taskId).id} cancelled.`),

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
 import { NameButton } from './NameButton.tsx';
-import type { Agent, Approval, Artifact, Review, StageStatus, Task, WorkflowStage, WorkflowStageDef, WorkflowState, WorkflowTemplate } from '@agent-hub/shared';
+import type { Agent, Approval, Artifact, Review, StageStatus, Task, WorkflowStage, WorkflowStageDef, WorkflowState, WorkflowTemplate, StageReturnPreview } from '@agent-hub/shared';
 import type { Api } from './api.ts';
 import { TYPE_LABEL } from './Artifacts.tsx';
 import { ArtifactLink } from './ArtifactViewer.tsx';
@@ -205,6 +205,7 @@ export function WorkflowPanel({
           artifacts={artifacts}
           approval={approvals.find((a) => a.stageId === sel.id && a.status === 'pending') ?? null}
           decisions={approvals.filter((a) => a.stageId === sel.id && a.status !== 'pending')}
+          canReturn={sel.status === 'COMPLETED' && sel.index < run.currentIndex && ['RUNNING', 'PAUSED'].includes(run.status)}
           act={act}
         />
       )}
@@ -221,6 +222,7 @@ function StageDetail({
   artifacts,
   approval,
   decisions = [],
+  canReturn = false,
   act,
 }: {
   api: Api;
@@ -232,6 +234,8 @@ function StageDetail({
   approval: Approval | null;
   /** Closed approvals of this stage (history: who decided, which versions). */
   decisions?: Approval[];
+  /** A completed stage before the current one: the owner may return the workflow to it. */
+  canReturn?: boolean;
   act: (fn: () => Promise<unknown>) => void;
 }) {
   const [comment, setComment] = useState('');
@@ -257,6 +261,7 @@ function StageDetail({
         </div>
       )}
       <StageOutputs api={api} stage={stage} outputs={def.outputs} act={act} />
+      {canReturn && <ReturnToStage api={api} stage={stage} act={act} />}
       <div className="small">
         <span className="muted">Задачи ({own.length}): </span>
         {own.length ? own.map((t) => `${t.title} [${t.status}]`).join(', ') : '—'}
@@ -692,6 +697,81 @@ Workflow не перезапускается, принятые результа�
           </button>
         </>
       )}
+    </div>
+  );
+}
+
+/**
+ * Owner: return the running workflow to this completed stage. Shows what is affected (stages re-run, open tasks
+ * cancelled, approvals superseded, files and versions kept) and what blocks it, asks for the reason.
+ */
+function ReturnToStage({ api, stage, act }: { api: Api; stage: WorkflowStage; act: (fn: () => Promise<unknown>) => void }) {
+  const [preview, setPreview] = useState<StageReturnPreview | null>(null);
+  const [reason, setReason] = useState('');
+  const [err, setErr] = useState('');
+  const base = `/api/projects/${stage.projectId}/workflow`;
+  const load = () =>
+    api
+      .get<StageReturnPreview>(`${base}/return-preview?stageId=${encodeURIComponent(stage.id)}`)
+      .then((p) => (setPreview(p), setErr('')))
+      .catch((e) => setErr((e as Error).message));
+  if (!preview) {
+    return (
+      <div className="return-stage">
+        <button className="small" onClick={load} title="Повторить этот этап и перепроверить последующие">
+          <Icon name="refresh" size={13} /> Вернуться к этому этапу…
+        </button>
+        {err && <span className="error small"> {err}</span>}
+      </div>
+    );
+  }
+  const later = preview.stages.filter((x) => x.id !== preview.target.id);
+  const submit = async () => {
+    const ok = await ask(
+      `Вернуть workflow к этапу «${preview.target.name}»?\n\nПричина: ${reason.trim()}\n\nЭтап будет выполнен заново${later.length ? `, после него перепроверятся: ${later.map((x) => `«${x.name}»`).join(', ')}` : ''}. Открытые задачи будут отменены, ожидающие согласования — признаны неактуальными. Файлы и версии сохраняются.`,
+      { title: 'Возврат к этапу', confirmLabel: 'Вернуться', danger: false },
+    );
+    if (!ok) return;
+    act(() => api.post(`${base}/return`, { stageId: stage.id, reason: reason.trim() }).then(() => setPreview(null)));
+  };
+  return (
+    <div className="return-stage card">
+      <strong>Возврат к этапу «{preview.target.name}»</strong>
+      <div className="small">
+        <div>
+          <span className="muted">Этап выполняется заново: </span>
+          {preview.target.index + 1}. {preview.target.name}
+        </div>
+        <div>
+          <span className="muted">Перепроверяются после него (STALE): </span>
+          {later.length ? later.map((x) => `${x.index + 1}. ${x.name} [${x.status}]`).join(', ') : '—'}
+        </div>
+        <div>
+          <span className="muted">Открытые задачи — будут отменены (остаются в истории): </span>
+          {preview.tasks.length ? preview.tasks.map((t) => `«${t.title}» [${t.status}]`).join(', ') : '—'}
+        </div>
+        <div>
+          <span className="muted">Ожидающие согласования — утратят силу: </span>
+          {preview.approvals.length ? preview.approvals.map((a) => a.title).join('; ') : '—'}
+        </div>
+        <div>
+          <span className="muted">Сохраняются (файлы и версии, можно переиспользовать): </span>
+          {preview.artifacts.length ? preview.artifacts.map((a) => `${a.path ?? a.artifactId} v${a.version}`).join(', ') : '—'}
+        </div>
+      </div>
+      {preview.blockers.length > 0 && <div className="warn small">Сейчас нельзя: {preview.blockers.join('; ')}</div>}
+      <textarea rows={2} placeholder="Причина возврата (обязательно) — будет записана в историю" value={reason} onChange={(e) => setReason(e.target.value)} />
+      <div className="actions left">
+        <button className="primary small" disabled={reason.trim().length < 3 || preview.blockers.length > 0} onClick={submit}>
+          Вернуться к этапу
+        </button>
+        <button className="ghost small" onClick={load}>
+          Обновить
+        </button>
+        <button className="ghost small" onClick={() => setPreview(null)}>
+          Отмена
+        </button>
+      </div>
     </div>
   );
 }

@@ -20,6 +20,7 @@ import {
   type WorkflowStageDef,
   type WorkflowState,
   type WorkflowTemplate,
+ type StageReturnPreview,
 } from '@agent-hub/shared';
 import { MEDIA_PRODUCTION } from './builtin-templates.ts';
 import { ARTIFACT_TYPES } from '@agent-hub/shared';
@@ -29,6 +30,8 @@ import { HubError, type Store } from './store.ts';
 
 type Row = Record<string, any>;
 const now = () => new Date().toISOString();
+/** Automatic returns to an earlier stage per workflow run (loop guard for the AUTOMATIC policy). */
+const MAX_AUTO_RETURNS = 2;
 const newId = (p: string) => `${p}_${randomUUID().replaceAll('-', '').slice(0, 10)}`;
 const json = <T>(v: unknown, fallback: T): T => {
   try {
@@ -322,6 +325,137 @@ export class WorkflowEngine {
     );
     this.changed(st.projectId);
     return this.state(st.projectId)!;
+  }
+
+  // ------------------------------------------------------------ return to an earlier stage
+
+  /**
+   * What returning to `targetStageId` would touch, and what blocks it now. `except` — an agent whose own running
+   * turn does not count as a conflict (the architect asking from its turn).
+   */
+  returnPreview(projectId: string, targetStageId: string, except?: string): StageReturnPreview {
+    const s = this.activeState(projectId);
+    if (!s) throw new HubError('no active workflow', 404);
+    const target = s.stages.find((x) => x.id === targetStageId);
+    if (!target) throw new HubError('stage not found in the current workflow', 404);
+    if (!['RUNNING', 'PAUSED'].includes(s.run.status)) throw new HubError(`workflow is ${s.run.status}`, 409);
+    if (target.status !== 'COMPLETED') throw new HubError(`stage "${target.name}" is ${target.status} — only a completed earlier stage can be returned to`, 409);
+    if (target.index >= s.run.currentIndex) throw new HubError(`stage "${target.name}" is not before the current stage — nothing to return to`, 409);
+    const stages = s.stages.filter((x) => x.index >= target.index && !['PENDING', 'CANCELLED'].includes(x.status));
+    const ids = new Set(stages.map((x) => x.id));
+    const allTasks = this.store.listTasks(projectId).filter((t) => t.stageId && ids.has(t.stageId));
+    const tasks = allTasks.filter((t) => OPEN_TASK.includes(t.status) || t.status === 'paused');
+    const taskIds = new Set(tasks.map((t) => t.id));
+    const approvals = this.store
+      .getState(projectId)
+      .approvals.filter((a) => a.status === 'pending' && ((a.stageId && ids.has(a.stageId)) || (a.taskId && taskIds.has(a.taskId))));
+    const seen = new Map<string, ArtifactRef>();
+    for (const st of stages) for (const r of [...st.approvedVersions, ...st.outputVersions]) seen.set(`${r.artifactId}@${r.version}`, r);
+    for (const t of allTasks) for (const r of t.artifactVersions) seen.set(`${r.artifactId}@${r.version}`, r);
+    const blockers: string[] = [];
+    const busy = this.store.listAgents(projectId).filter((a) => a.name !== except && (a.state === 'running' || a.state === 'queued'));
+    if (busy.length) blockers.push(`агенты работают: ${busy.map((a) => `${a.name} (${a.state})`).join(', ')} — дождитесь окончания хода или поставьте проект на паузу`);
+    const active = Number((this.db.prepare("SELECT COUNT(*) AS n FROM tool_executions WHERE project_id = ? AND status IN ('QUEUED', 'RUNNING')").get(projectId) as { n: number }).n);
+    if (active) blockers.push(`выполняются инструменты: ${active} — дождитесь завершения или отмените их`);
+    return {
+      target: { id: target.id, index: target.index, name: target.name },
+      stages: stages.map((x) => ({ id: x.id, index: x.index, name: x.name, status: x.status })),
+      tasks: tasks.map((t) => ({ id: t.id, title: t.title, status: t.status, assignee: t.assignee })),
+      approvals: approvals.map((a) => ({ id: a.id, kind: a.kind, title: a.title })),
+      artifacts: [...seen.values()].map((r) => ({ artifactId: r.artifactId, version: r.version, path: r.path, sha256: r.sha256 })),
+      blockers,
+    };
+  }
+
+  /**
+   * Return the workflow to an earlier completed stage: the target is re-run (next attempt), every later stage
+   * that already started becomes STALE (re-checked in order after the target — automatically when automatic
+   * recovery is on, otherwise the run pauses there as with any STALE stage). Open tasks of those stages are
+   * cancelled and their pending approvals superseded. Nothing is deleted: files, artifact versions with SHA-256,
+   * tasks, reviews, approvals and paid tool history stay; existing files can be reused.
+   */
+  returnToStage(projectId: string, targetStageId: string, reason: string, by: string, except?: string): WorkflowState {
+    const why = reason.trim();
+    if (why.length < 3) throw new HubError('state the reason for the return');
+    const p = this.returnPreview(projectId, targetStageId, except);
+    if (p.blockers.length) throw new HubError(`return is not possible right now: ${p.blockers.join('; ')}`, 409);
+    const s = this.activeState(projectId)!;
+    const note = `возврат к этапу «${p.target.name}»: ${why}`;
+    for (const t of p.tasks) {
+      this.store.supersedeTaskApprovals(projectId, t.id, note);
+      this.store.cancelTask(projectId, t.id);
+    }
+    for (const x of p.stages) {
+      const st = this.getStage(x.id);
+      this.closeStageApprovals(st, 'superseded', note, 'system');
+      if (st.id !== p.target.id) this.setStage(st.id, { status: 'STALE', reason: note });
+    }
+    this.setStage(p.target.id, { status: 'PENDING', reason: '' });
+    this.setRun(s.run.id, { status: 'RUNNING', reason: '' });
+    const kept = p.artifacts.map((a) => `${a.path ?? a.artifactId} v${a.version}`);
+    this.store.postMessage(
+      projectId,
+      SYSTEM,
+      null,
+      `↩ Workflow возвращён к этапу ${p.target.index + 1} «${p.target.name}» (${by}). Причина: ${why}.` +
+        (p.stages.length > 1 ? `\nПерепроверяются после него (STALE): ${p.stages.filter((x) => x.id !== p.target.id).map((x) => `«${x.name}»`).join(', ')}.` : '') +
+        (p.tasks.length ? `\nОтменены открытые задачи: ${p.tasks.map((t) => `«${t.title}»`).join(', ')}.` : '') +
+        (kept.length ? `\nФайлы и версии сохранены и могут быть использованы повторно (платные операции не повторять без необходимости): ${kept.join(', ')}.` : ''),
+      null,
+      false,
+    );
+    this.startStage(this.getStage(p.target.id), `returned: ${why}`, why);
+    return this.state(projectId)!;
+  }
+
+  /**
+   * Architect (MCP): ask to return to an earlier stage. MANUAL → an approval for the owner. AUTOMATIC → performed
+   * at once only when it is safe: nothing else is running, no owner decision is waiting in the affected stages, no
+   * stage in that range was approved by the owner by hand, and fewer than MAX_AUTO_RETURNS automatic returns were
+   * made in this run. Otherwise it also goes to the owner.
+   */
+  requestReturn(projectId: string, architect: string, stageRef: string, reason: string): { done: boolean; message: string } {
+    const s = this.activeState(projectId);
+    if (!s) throw new HubError('no active workflow', 404);
+    const ref = stageRef.trim().toLowerCase();
+    const target = s.stages.find((x) => x.key.toLowerCase() === ref || x.name.toLowerCase() === ref || String(x.index + 1) === ref);
+    if (!target) throw new HubError(`stage "${stageRef}" not found — use its number, key or name`, 404);
+    if (reason.trim().length < 10) throw new HubError('explain the reason (what is wrong in that stage and why it must be redone)');
+    const p = this.returnPreview(projectId, target.id, architect);
+    if (this.db.prepare("SELECT 1 FROM approvals WHERE project_id = ? AND kind = 'rollback' AND status = 'pending'").get(projectId)) {
+      throw new HubError('a return request is already waiting for the owner', 409);
+    }
+    const auto = this.store.getProject(projectId).approvalPolicy === 'AUTOMATIC';
+    const ids = new Set(p.stages.map((x) => x.id));
+    const ownerDecided = this.store.getState(projectId).approvals.some((a) => a.kind === 'stage' && a.status === 'approved' && a.decidedBy === 'human' && a.stageId && ids.has(a.stageId));
+    const autoUsed = Number((this.db.prepare('SELECT auto_returns AS n FROM workflow_runs WHERE id = ?').get(s.run.id) as { n: number }).n);
+    const why: string[] = [];
+    if (!auto) why.push('политика согласований MANUAL');
+    if (p.blockers.length) why.push(...p.blockers);
+    // Any owner decision still open (a gate or task acceptance in the range, a question, an escalation, a paid
+    // operation) means the owner is involved right now — an automatic return could overtake that decision.
+    const ownerPending = p.approvals.length > 0 || this.store.getState(projectId).approvals.some((a) => a.status === 'pending' && ['question', 'escalation', 'tool', 'stage'].includes(a.kind));
+    if (ownerPending) why.push('ждут решения владельца (согласования / вопросы)');
+    if (ownerDecided) why.push('этап в этом диапазоне согласован владельцем вручную');
+    if (autoUsed >= MAX_AUTO_RETURNS) why.push(`лимит автоматических возвратов (${MAX_AUTO_RETURNS}) исчерпан`);
+    if (!why.length) {
+      this.db.prepare('UPDATE workflow_runs SET auto_returns = auto_returns + 1 WHERE id = ?').run(s.run.id);
+      this.returnToStage(projectId, target.id, reason, `автоматически (политика AUTOMATIC), запрос ${architect}`, architect);
+      return { done: true, message: `Returned to stage ${target.index + 1} "${target.name}" automatically (policy AUTOMATIC, ${autoUsed + 1}/${MAX_AUTO_RETURNS}). It is running again — plan it now; later stages are STALE and are re-checked after it. Reuse existing files (no repeated paid operations).` };
+    }
+    this.store.createApproval(
+      projectId,
+      'rollback',
+      architect,
+      null,
+      `Return the workflow to stage ${target.index + 1} "${target.name}"`,
+      `Reason: ${reason.trim().replace(/\n/g, ' ')}\nRequested by: ${architect}\nNeeds the owner because: ${why.join('; ')}\n\nRe-run: ${p.stages.map((x) => `${x.index + 1}. ${x.name} [${x.status}]`).join(', ')}\nOpen tasks to cancel: ${p.tasks.map((t) => t.title).join(', ') || '—'}\nPending approvals to supersede: ${p.approvals.map((a) => a.title).join(', ') || '—'}\nKept (files and versions): ${p.artifacts.map((a) => `${a.path ?? a.artifactId} v${a.version}`).join(', ') || '—'}`,
+      [],
+      null,
+      target.id,
+    );
+    this.store.postMessage(projectId, SYSTEM, HUMAN, `↩ ${architect} просит вернуть workflow к этапу «${target.name}»: ${reason.trim()}. Нужно ваше решение.`, null, false);
+    return { done: false, message: `Return to stage ${target.index + 1} "${target.name}" requested — waiting for the owner (${why.join('; ')}). End your turn; you will be woken when the owner decides.` };
   }
 
   /** Start a PENDING run: first stage RUNNING, project running, architect woken. */

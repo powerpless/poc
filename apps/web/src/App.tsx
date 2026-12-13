@@ -949,7 +949,7 @@ function ApprovalCard({
   onStageDecision: (stageId: string, d: 'approve' | 'changes' | 'reject', comment: string) => void;
 }) {
   const [resp, setResp] = useState('');
-  const kind = { task: 'Новая задача', merge: production ? 'Приёмка результата' : 'Слияние', question: 'Вопрос', escalation: 'Эскалация', knowledge: 'Правило базы знаний', stage: 'Согласование этапа workflow', tool: 'Платная операция инструмента' }[a.kind];
+  const kind = { task: 'Новая задача', merge: production ? 'Приёмка результата' : 'Слияние', question: 'Вопрос', escalation: 'Эскалация', knowledge: 'Правило базы знаний', stage: 'Согласование этапа workflow', tool: 'Платная операция инструмента', rollback: 'Возврат workflow к этапу' }[a.kind];
   return (
     <div className="approval card">
       <div className="small muted">

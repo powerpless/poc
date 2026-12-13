@@ -840,3 +840,5 @@ html.desktop .drawer-overlay { top: 36px; }
 .usage-table th, .usage-table td { text-align: right; padding: 3px 6px; border-bottom: 1px solid var(--border); white-space: nowrap; }
 .usage-table th:first-child, .usage-table td:first-child { text-align: left; white-space: normal; }
 .usage-table th { color: var(--muted); font-weight: 500; }
+.return-stage { display: grid; gap: 6px; margin-top: 4px; }
+.return-stage.card { padding: 10px 12px; border-color: color-mix(in srgb, var(--accent) 40%, var(--border)); }

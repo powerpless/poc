@@ -1042,6 +1042,11 @@ export class Store {
     }
   }
 
+  /** Pending approvals of a task become void (a newer decision context replaced them). */
+  supersedeTaskApprovals(projectId: string, taskId: string, reason: string) {
+    this.closePendingApprovals(projectId, taskId, null, 'superseded', reason);
+  }
+
   cancelTask(projectId: string, id: string): Task {
     this.closePendingApprovals(projectId, id, null, 'rejected', 'task cancelled');
     return this.patchTask(projectId, id, { status: 'cancelled', paused_reason: '' });
@@ -1099,6 +1104,11 @@ export class Store {
   resolveApproval(id: string, decision: 'approved' | 'rejected', response = ''): Approval {
     const a = this.getApproval(id);
     if (a.status !== 'pending') throw new HubError(`approval already ${a.status}`, 409);
+    // Return to an earlier stage: performed first — if it is blocked right now the approval stays pending.
+    if (a.kind === 'rollback' && decision === 'approved' && a.stageId) {
+      const why = /^Reason: (.*)$/m.exec(a.details)?.[1] ?? a.title;
+      this.workflow.returnToStage(a.projectId, a.stageId, `${why} (одобрено владельцем${response ? `: ${response}` : ''})`, `владелец по запросу ${a.requestedBy}`);
+    }
     // Production acceptance covers only the reviewed versions: if they changed since, the approval is void.
     if (a.kind === 'merge' && decision === 'approved' && a.taskId && this.getProject(a.projectId).kind === 'production') {
       const t = this.getTask(a.projectId, a.taskId);

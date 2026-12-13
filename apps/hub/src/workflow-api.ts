@@ -55,6 +55,16 @@ export function registerWorkflowRoutes(api: FastifyInstance, store: Store) {
     return action === 'start' ? wf.start(p.id) : action === 'pause' ? wf.pause(p.id) : action === 'resume' ? wf.resume(p.id) : wf.cancel(p.id);
   });
 
+  // Owner only (admin API): return the running workflow to an earlier completed stage.
+  api.get('/projects/:id/workflow/return-preview', async (req) => {
+    const { stageId } = z.object({ stageId: z.string() }).parse(req.query);
+    return wf.returnPreview((req.params as any).id, stageId);
+  });
+  api.post('/projects/:id/workflow/return', async (req) => {
+    const b = z.object({ stageId: z.string(), reason: z.string().trim().min(3).max(2000) }).parse(req.body);
+    return wf.returnToStage((req.params as any).id, b.stageId, b.reason, 'владелец');
+  });
+
   // Owner only (admin API; no MCP tool): expected outputs of an unfinished stage of the running workflow.
   api.put('/workflow/stages/:id/outputs', async (req) => {
     const { outputs } = z.object({ outputs: z.array(z.string().max(500)).max(50) }).parse(req.body);

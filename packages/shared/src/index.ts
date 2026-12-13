@@ -191,7 +191,23 @@ export interface Message {
 
 /** knowledge: an agent-proposed knowledge-base rule waiting for the user's approval. */
 /** stage: a workflow approval gate (result of a stage, bound to artifact versions). */
-export type ApprovalKind = 'task' | 'merge' | 'question' | 'escalation' | 'knowledge' | 'stage' | 'tool';
+/** rollback: the architect asks to return the workflow to an earlier stage (stageId = the target stage). */
+export type ApprovalKind = 'task' | 'merge' | 'question' | 'escalation' | 'knowledge' | 'stage' | 'tool' | 'rollback';
+
+/** What returning a workflow to an earlier stage would touch (shown before the owner confirms). */
+export interface StageReturnPreview {
+  target: { id: string; index: number; name: string };
+  /** The target and every later stage that already started — they will be re-run (later ones marked STALE). */
+  stages: { id: string; index: number; name: string; status: string }[];
+  /** Open tasks of those stages — cancelled (kept in history, not deleted). */
+  tasks: { id: string; title: string; status: string; assignee: string | null }[];
+  /** Pending approvals of those stages / tasks — superseded. */
+  approvals: { id: string; kind: string; title: string }[];
+  /** Artifacts produced in those stages — all files and versions are kept and can be reused. */
+  artifacts: { artifactId: string; version: number; path?: string; sha256?: string }[];
+  /** Why the return cannot happen right now (running agents / tools). Empty = allowed. */
+  blockers: string[];
+}
 
 export interface Approval {
   id: string;

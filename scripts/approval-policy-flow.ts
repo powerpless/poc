@@ -134,7 +134,7 @@ try {
   assert(A.project.approvalPolicy === 'AUTOMATIC', 'policy chosen when the production project is created');
   assert((await call('PATCH', `/api/projects/${plain.id}`, { approvalPolicy: 'AUTOMATIC' }, A.arch)).status === 401, 'agent token cannot change the policy (admin API only)');
   assert((await call('PATCH', `/api/projects/${plain.id}`, { approvalPolicy: 'AUTOMATIC' }, RUNNER_TOKEN)).status === 401, 'runner token cannot change the policy');
-  const toolNames = [...(await mcp(A.arch, 'tools/list')).tools, ...(await mcp(A.exe, 'tools/list')).tools].map((t: any) => `${t.name} ${t.description ?? ''}`.toLowerCase());
+  const toolNames = [...(await mcp(A.arch, 'tools/list')).tools, ...(await mcp(A.exe, 'tools/list')).tools].map((t: any) => String(t.name).toLowerCase()); // names only: descriptions may mention the policy
   assert(!toolNames.some((n) => /polic|update_project|set_project|approve_stage|decide/.test(n)), 'no MCP tool changes the policy or decides a stage gate');
 
   console.log('\n  AUTOMATIC: closes the gate only after every stage rule');
