@@ -42,7 +42,8 @@
     "test:approval-policy": "tsx scripts/approval-policy-flow.ts",
     "test:workflow-upgrade": "tsx scripts/workflow-upgrade-flow.ts",
     "test:diagnostic-wildcard": "tsx scripts/diagnostic-wildcard-flow.ts",
-    "test:stage-outputs": "tsx scripts/stage-outputs-flow.ts"
+    "test:stage-outputs": "tsx scripts/stage-outputs-flow.ts",
+    "test:orchestration": "tsx scripts/orchestration-flow.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

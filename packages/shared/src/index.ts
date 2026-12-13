@@ -229,6 +229,29 @@ export interface Run {
   log: string;
   startedAt: string;
   finishedAt: string | null;
+  /** Workflow stage that was current when the turn started (null outside a workflow). */
+  stageId?: string | null;
+  /** Usage reported by the CLI for this turn; null when the CLI reported nothing (older runs, other runners). */
+  usage?: RunUsage | null;
+}
+
+/**
+ * Token usage of one turn as reported by the CLI itself. null = not reported (not available), never "0".
+ * inputTokens is uncached input; costUsd is the CLI's own estimate at API rates — it is NOT the consumption of a
+ * subscription limit (the CLIs do not report that).
+ */
+export interface RunUsage {
+  provider: Provider;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheCreationTokens: number | null;
+  cacheReadTokens: number | null;
+  /** Model API requests (Claude: distinct responses); null when not reported (Codex). */
+  requests: number | null;
+  /** Duration reported by the CLI (the run's own start / finish times are separate). */
+  durationMs: number | null;
+  costUsd: number | null;
+  model?: string | null;
 }
 
 export interface ProjectState {
@@ -1017,4 +1040,40 @@ export interface StorageRequest {
   projectId: string;
   paths: string[];
   dirs: string[];
+}
+
+/** Sum of reported usage over runs of ONE provider. A field stays null if no run reported it. */
+export interface UsageTotals {
+  runs: number;
+  /** Runs with any usage reported by the CLI. */
+  withData: number;
+  inputTokens: number | null;
+  outputTokens: number | null;
+  cacheCreationTokens: number | null;
+  cacheReadTokens: number | null;
+  requests: number | null;
+  /** Wall-clock time of the runs (start → finish, from the hub), seconds. */
+  durationSec: number | null;
+  costUsd: number | null;
+}
+
+export function sumUsage(runs: Pick<Run, 'usage' | 'startedAt' | 'finishedAt'>[]): UsageTotals {
+  const t: UsageTotals = { runs: runs.length, withData: 0, inputTokens: null, outputTokens: null, cacheCreationTokens: null, cacheReadTokens: null, requests: null, durationSec: null, costUsd: null };
+  const add = (k: keyof UsageTotals, v: number | null | undefined) => {
+    if (v == null) return;
+    (t as unknown as Record<string, number | null>)[k] = ((t[k] as number | null) ?? 0) + v;
+  };
+  for (const r of runs) {
+    if (r.finishedAt) add('durationSec', (Date.parse(r.finishedAt) - Date.parse(r.startedAt)) / 1000);
+    const u = r.usage;
+    if (!u) continue;
+    t.withData++;
+    add('inputTokens', u.inputTokens);
+    add('outputTokens', u.outputTokens);
+    add('cacheCreationTokens', u.cacheCreationTokens);
+    add('cacheReadTokens', u.cacheReadTokens);
+    add('requests', u.requests);
+    add('costUsd', u.costUsd);
+  }
+  return t;
 }

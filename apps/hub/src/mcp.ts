@@ -404,7 +404,8 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
       description:
         'Queue a production tool on the runner. Returns at once with an execution id — the tool runs asynchronously. ' +
         'Do NOT poll: you are woken with the result when it finishes (then call get_tool_execution). End your turn or continue other work. ' +
-        'Identical runs (same tool, params, task and stage attempt) are not started twice. Outputs become artifacts but are NOT approved — submit them for review as usual.',
+        'Identical runs (same tool, params, task and stage attempt) are not started twice. Outputs become artifacts but are NOT approved — submit them for review as usual. ' +
+        'For SHORT steps (status checks, verification, quick conversions — seconds, not minutes) pass wait_timeout_seconds (up to 90): if the tool finishes in time you get the full result in this call and continue in the same turn, and you are not woken for it. If it takes longer it simply continues asynchronously (not restarted) and you are woken as usual. Do not wait on long jobs such as renders.',
       inputSchema: {
         tool_id: z.string(),
         params: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])).default({}),
@@ -412,11 +413,19 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
         register_outputs: z.boolean().optional().describe('Register declared outputs as artifacts (default true)'),
         request_id: z.string().max(100).optional().describe('Idempotency key for retries'),
         rerun: z.boolean().optional().describe('Run again although an identical run already completed'),
+        wait_timeout_seconds: z.number().int().min(0).max(90).optional().describe('Wait up to N seconds (max 90) for the result in this call — for short steps only'),
       },
     },
-    ({ tool_id, params, task_id, register_outputs, request_id, rerun }) =>
-      guard(() => {
+    ({ tool_id, params, task_id, register_outputs, request_id, rerun, wait_timeout_seconds }, extra) =>
+      guard(async () => {
         const r = store.tools.run(pid, agent.name, { toolId: tool_id, params, taskId: task_id, registerOutputs: register_outputs, requestId: request_id, rerun });
+        const wait = Math.min(90, Math.max(0, wait_timeout_seconds ?? 0));
+        if (r.duplicate && !['QUEUED', 'RUNNING'].includes(r.execution.status)) return `An identical execution already exists — not started again:\n${fmtExec(r.execution, store.tools.getLog(r.execution.id))}`;
+        if (wait > 0 && !r.execution.awaitingApproval) {
+          const w = await store.tools.waitForResult(r.execution.id, wait * 1000, extra?.signal);
+          if (w.delivered) return `Finished ${w.execution.id} — result delivered in this call (you will not be woken for it):\n${fmtExec(w.execution, store.tools.getLog(w.execution.id))}`;
+          return `${r.duplicate ? 'An identical execution is already running' : `Queued ${r.execution.id}`} — still ${w.execution.status} after ${wait}s; it continues asynchronously (not restarted). You will be woken when it finishes; do not poll.`;
+        }
         return r.duplicate
           ? `An identical execution already exists — not started again:\n${fmtExec(r.execution)}`
           : `Queued ${r.execution.id}${r.execution.awaitingApproval ? ' — waiting for the user\'s permission (paid operation in manual mode)' : ''}. You will be woken when it finishes; do not poll.`;

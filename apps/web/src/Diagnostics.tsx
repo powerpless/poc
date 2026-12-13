@@ -4,6 +4,7 @@ import type { Api } from './api.ts';
 import { fmtSize } from './Artifacts.tsx';
 import { Skeleton, ask } from './Feedback.tsx';
 import { Select } from './Select.tsx';
+import { UsageByProject } from './Usage.tsx';
 
 const mb = (n: number | null | undefined) => (n == null ? '—' : n >= 1024 ? `${(n / 1024).toFixed(1)} ГБ` : `${n} МБ`);
 const at = (s?: string | null) => (s ? new Date(s).toLocaleString() : '—');
@@ -39,6 +40,7 @@ export function DiagnosticsView({ api, refreshKey }: { api: Api; refreshKey: num
           </a>
         </div>
       </div>
+      <UsageByProject api={api} />
       <div className={`card diag-summary ${d.ok ? 'ok' : 'bad'}`}>
         <strong>{d.ok ? '✔ Проблем не обнаружено' : `Обнаружено проблем: ${d.problems.length}`}</strong>
         {d.problems.length > 0 && (

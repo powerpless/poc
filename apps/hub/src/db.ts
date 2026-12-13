@@ -321,6 +321,9 @@ function migrate(db: DatabaseSync) {
   add('projects', 'repo_url', "TEXT NOT NULL DEFAULT ''");
   add('projects', 'auto_push', 'INTEGER NOT NULL DEFAULT 0');
   add('messages', 'media_id', 'TEXT');
+  // Per-run token usage reported by the CLI (JSON, null = not reported) and the workflow stage at run start.
+  add('runs', 'usage', 'TEXT');
+  add('runs', 'stage_id', 'TEXT');
   // Artifact versions produced directly for an architect-owned workflow stage (no task).
   add('artifact_versions', 'stage_id', 'TEXT');
   // Editable agent settings. responsibilities NULL = role default; default_role backfilled from role.

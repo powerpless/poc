@@ -591,7 +591,60 @@ export class ToolEngine {
   }
 
   /** Event-driven: a message to the requester and a wake-up (only for current, non-stale runs). */
+  /**
+   * Agents waiting for a result inside their own MCP call (run_production_tool with wait_timeout_seconds).
+   * Node runs one callback at a time, so a result is handed either to the waiter or to the normal notification
+   * (chat message + wake) — never both, never neither.
+   */
+  private syncWaiters = new Map<string, (e: ToolExecution) => void>();
+
+  /**
+   * Wait up to `timeoutMs` for an execution to finish. `delivered` — the result goes back in the caller's MCP
+   * call and no message / wake is created for it. Otherwise (timeout, client gone, already finished, waiting for
+   * a paid-operation permission) the existing asynchronous path applies; the tool is never started again.
+   */
+  waitForResult(id: string, timeoutMs: number, signal?: AbortSignal): Promise<{ execution: ToolExecution; delivered: boolean }> {
+    const cur = this.getExecution(id);
+    if (!ACTIVE.includes(cur.status) || cur.awaitingApproval || this.syncWaiters.has(id) || timeoutMs <= 0) return Promise.resolve({ execution: cur, delivered: false });
+    return new Promise((resolve) => {
+      let finished = false;
+      const giveUp = () => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        if (this.syncWaiters.get(id) === deliver) this.syncWaiters.delete(id);
+        resolve({ execution: this.getExecution(id), delivered: false });
+      };
+      const deliver = (e: ToolExecution) => {
+        if (finished) return;
+        finished = true;
+        clearTimeout(timer);
+        resolve({ execution: e, delivered: true });
+      };
+      const timer = setTimeout(giveUp, timeoutMs);
+      signal?.addEventListener('abort', giveUp, { once: true });
+      this.syncWaiters.set(id, deliver);
+    });
+  }
+
   private notifyRequester(e: ToolExecution) {
+    const waiter = this.syncWaiters.get(e.id);
+    if (waiter) {
+      this.syncWaiters.delete(e.id);
+      // Delivered in the agent's own call — only while that agent's turn is still running (otherwise the call is gone).
+      const live = e.requestedBy !== HUMAN && (() => {
+        try {
+          return this.store.getAgent(e.projectId, e.requestedBy).state === 'running';
+        } catch {
+          return false;
+        }
+      })();
+      if (live) {
+        this.appendLogForce(e.id, '— result delivered in the requesting agent’s MCP call (no wake-up)');
+        waiter(e);
+        return;
+      }
+    }
     const summary =
       `Tool execution ${e.id} (${e.toolName}) finished: ${e.status}` +
       (e.error ? ` — ${e.error}` : '') +

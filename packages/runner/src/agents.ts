@@ -1,6 +1,7 @@
 import type { AgentContextBundle, AgentWithToken, Autonomy, Project, ProjectKind, ProviderSettings, Role } from '@agent-hub/shared';
 import { claudeConnection, codexConnection } from './providers.ts';
 import { buildAgentPrompt } from '@agent-hub/shared/prompt';
+import { usageCollector, type UsageCollector } from './usage.ts';
 
 export interface Invocation {
   command: string;
@@ -11,6 +12,8 @@ export interface Invocation {
   stdin: string;
   /** Turns one line of stdout into a short human-readable log line (or null to skip). */
   summarize: (line: string) => string | null;
+  /** Collects the token usage the CLI reports in its JSON events. */
+  usage?: UsageCollector;
 }
 
 export interface InvocationInput {
@@ -68,7 +71,7 @@ function codex(i: InvocationInput, prompt: string): Invocation {
   const conn = codexConnection(i.settings, i.agent.model);
   args.push(...conn.args);
   args.push('-'); // prompt from stdin
-  return { command: 'codex', args, env: { ...conn.env, ...env }, unset: conn.unset, stdin: prompt, summarize: summarizeCodex };
+  return { command: 'codex', args, env: { ...conn.env, ...env }, unset: conn.unset, stdin: prompt, summarize: summarizeCodex, usage: usageCollector('codex') };
 }
 
 /**
@@ -134,7 +137,7 @@ function claude(i: InvocationInput, prompt: string): Invocation {
   args.push(...claudePermissions(i.project.autonomy, i.agent.role, i.media ? ['mcp__hub', 'mcp__media'] : ['mcp__hub'], i.project.kind === 'production'));
   const conn = claudeConnection(i.settings, i.agent.model);
   args.push(...conn.args);
-  return { command: 'claude', args, env: { ...conn.env, ...env }, unset: conn.unset, stdin: prompt, summarize: summarizeClaude };
+  return { command: 'claude', args, env: { ...conn.env, ...env }, unset: conn.unset, stdin: prompt, summarize: summarizeClaude, usage: usageCollector('claude') };
 }
 
 /** Claude Code edits are limited to the working directory; the architect gets read tools (production: plus edits inside the cwd). */

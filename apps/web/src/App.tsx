@@ -35,6 +35,7 @@ import { Select } from './Select.tsx';
 import { AnimatePresence, motion } from 'motion/react';
 import * as Menu from '@radix-ui/react-dropdown-menu';
 import { AgentsPanel } from './Activity.tsx';
+import { ProjectUsage, RunUsageLine } from './Usage.tsx';
 
 const AUTONOMY_INFO: Record<Autonomy, string> = {
   manual: 'Каждую задачу и каждое слияние / приёмку результата одобряете вы',
@@ -822,6 +823,7 @@ function ProjectView({
           ) : (
             <>
           <MediaList media={media} mediaUrl={(id) => api.mediaUrl(id)} onDelete={async (id) => (await ask('Удалить аудио из хаба? Файл в репозитории останется.')) && act(() => api.del(`/api/media/${id}`))} />
+          <ProjectUsage api={api} projectId={p.id} version={runs.map((r) => `${r.id}:${r.status}`).join(",")} />
           <Runs runs={runs} />
             </>
           )}
@@ -1337,6 +1339,7 @@ function Runs({ runs }: { runs: Run[] }) {
               {new Date(r.startedAt).toLocaleTimeString()} — {r.reason}
             </span>
           </summary>
+          <RunUsageLine run={r} />
           <pre className="log">{r.log || '…'}</pre>
         </details>
       ))}

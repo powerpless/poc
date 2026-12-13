@@ -7,6 +7,7 @@ import { randomBytes, randomUUID } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
 import {
   DEFAULT_ELEVENLABS_SETTINGS,
+  type RunUsage,
   type ApprovalPolicy,
   AUTOMATIC_DECIDER,
   DEFAULT_TOOL_LIMITS,
@@ -249,6 +250,8 @@ const toRun = (r: Row): Run => ({
   log: r.log,
   startedAt: r.started_at,
   finishedAt: r.finished_at,
+  stageId: r.stage_id ?? null,
+  usage: r.usage ? (JSON.parse(r.usage) as RunUsage) : null,
 });
 
 export interface CreateProjectInput {
@@ -307,6 +310,11 @@ export class Store {
   }
 
   // ---------------------------------------------------------------- projects
+
+  /** All runs of a project (getState returns only the latest ones) — for usage totals. */
+  allRuns(projectId: string): Run[] {
+    return this.db.prepare("SELECT id, project_id, agent, reason, status, '' AS log, started_at, finished_at, stage_id, usage FROM runs WHERE project_id = ? ORDER BY started_at").all(projectId).map(toRun);
+  }
 
   listProjects(): Project[] {
     return this.db.prepare('SELECT * FROM projects ORDER BY created_at DESC').all().map(toProject);
@@ -1478,6 +1486,47 @@ export class Store {
 
   // -------------------------------------------------------------------- runs
 
+  /**
+   * Wake reasons still worth a turn right now. Exact duplicates are merged. For the architect, "stage N started —
+   * plan its tasks" is dropped when that executor stage already has an open task for the executor (it was created
+   * in the turn that completed the previous stage). Messages, tool results, reviews and owner decisions are kept.
+   */
+  relevantWakeReasons(projectId: string, agentName: string, reasons: string[]): string[] {
+    const uniq = [...new Set(reasons.map((r) => r.trim()).filter(Boolean))];
+    let agent: Agent;
+    try {
+      agent = this.getAgent(projectId, agentName);
+    } catch {
+      return uniq;
+    }
+    if (agent.role !== 'architect') return uniq;
+    const wf = this.workflow.state(projectId);
+    const cur = wf && wf.run.status === 'RUNNING' ? wf.stages[wf.run.currentIndex] : null;
+    const def = cur ? wf!.run.stages[cur.index] : null;
+    if (!cur || !def || def.role !== 'executor' || !['RUNNING', 'IN_REVIEW'].includes(cur.status)) return uniq;
+    const hasTask = this.listTasks(projectId).some((t) => t.stageId === cur.id && ['todo', 'in_progress', 'review', 'merge_pending'].includes(t.status) && !!t.assignee && this.getAgent(projectId, t.assignee).role === 'executor');
+    if (!hasTask) return uniq;
+    const stageStart = new RegExp(`^workflow stage ${cur.index + 1}/\\d+ ".*" (started|re-started) \\(.*\\) — plan its tasks$`);
+    return uniq.filter((r) => !stageStart.test(r));
+  }
+
+  /** A queued turn with nothing left to do: the agent goes back to idle, nothing is started, no tokens are spent. */
+  skipQueuedTurn(projectId: string, agentName: string, reasons: string[]) {
+    try {
+      const a = this.getAgent(projectId, agentName);
+      if (a.state === 'queued') this.setAgentState(projectId, agentName, 'idle');
+    } catch {
+      return;
+    }
+    void reasons;
+  }
+
+  private currentStageId(projectId: string): string | null {
+    const wf = this.workflow.state(projectId);
+    if (!wf || !['RUNNING', 'PAUSED'].includes(wf.run.status)) return null;
+    return wf.stages[wf.run.currentIndex]?.id ?? null;
+  }
+
   startRun(projectId: string, agent: string, reason: string): Run | null {
     const p = this.getProject(projectId);
     if (p.status !== 'running') return null;
@@ -1493,8 +1542,8 @@ export class Store {
     this.emit({ type: 'project.updated', projectId, project: this.getProject(projectId) });
     const id = shortId('r');
     this.db
-      .prepare(`INSERT INTO runs (id, project_id, agent, reason, status, started_at) VALUES (?, ?, ?, ?, 'running', ?)`)
-      .run(id, projectId, agent, reason, now());
+      .prepare(`INSERT INTO runs (id, project_id, agent, reason, status, started_at, stage_id) VALUES (?, ?, ?, ?, 'running', ?, ?)`)
+      .run(id, projectId, agent, reason, now(), this.currentStageId(projectId));
     this.setAgentState(projectId, agent, 'running');
     const run = this.getRun(id);
     this.emit({ type: 'run.updated', projectId, run });
@@ -1515,10 +1564,10 @@ export class Store {
     this.emit({ type: 'run.updated', projectId: run.projectId, run: { ...run, log } });
   }
 
-  finishRun(id: string, status: 'ok' | 'error', requeue: boolean, failure: TurnFailure | null = null) {
+  finishRun(id: string, status: 'ok' | 'error', requeue: boolean, failure: TurnFailure | null = null, usage: RunUsage | null = null) {
     const run = this.getRun(id);
     if (run.status !== 'running') return; // already closed (duplicate report after a reconnect)
-    this.db.prepare('UPDATE runs SET status = ?, finished_at = ?, failure = ? WHERE id = ?').run(status, now(), failure ? JSON.stringify(failure) : null, id);
+    this.db.prepare('UPDATE runs SET status = ?, finished_at = ?, failure = ?, usage = ? WHERE id = ?').run(status, now(), failure ? JSON.stringify(failure) : null, usage ? JSON.stringify(usage) : null, id);
     this.emit({ type: 'run.updated', projectId: run.projectId, run: this.getRun(id) });
     const decided = this.reliability.afterRun(run.projectId, run.agent, status, failure, run.reason);
     if (decided !== 'paused') this.setAgentState(run.projectId, run.agent, decided ?? (status === 'error' ? 'error' : requeue ? 'queued' : 'idle'));

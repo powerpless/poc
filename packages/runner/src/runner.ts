@@ -24,6 +24,7 @@ import {
   type ProviderAction,
   type ProviderStatus,
   type Run,
+  type RunUsage,
   type Settings,
 } from '@agent-hub/shared';
 import { buildEnv, checkStatus, login, logout, testConnection, type Streamed } from './providers.ts';
@@ -569,7 +570,8 @@ export class Runner {
 
   // ----------------------------------------------------------------- turns
 
-  private async turn(projectId: string, agentName: string, reasons: string[], hasMore: () => boolean) {
+  private async turn(projectId: string, agentName: string, queuedReasons: string[], hasMore: () => boolean) {
+    let reasons = queuedReasons;
     const p = await this.project(projectId);
     if (p.status !== 'running') return;
     const team: AgentWithToken[] = await this.api('GET', `/api/runner/projects/${projectId}/agents`);
@@ -578,13 +580,18 @@ export class Runner {
     const settings = await this.settings();
     const providerSettings = settings.providers[agent.provider];
 
-    const { run } = await this.api<{ run: Run | null }>('POST', '/api/runner/runs', { projectId, agent: agentName, reason: reasons.join('; ') });
-    if (!run) return; // paused or budget exhausted
+    // The hub may drop reasons that became redundant while the turn was queued (e.g. "stage started — plan its tasks"
+    // when the task already exists) and skip the turn when nothing is left.
+    const started = await this.api<{ run: Run | null; reasons?: string[] }>('POST', '/api/runner/runs', { projectId, agent: agentName, reason: reasons.join('; '), reasons });
+    const run = started.run;
+    if (!run) return; // paused, budget exhausted or nothing left to do
+    if (started.reasons?.length) reasons = started.reasons;
 
     const logChunk = (s: string) => this.api('POST', `/api/runner/runs/${run.id}/log`, { chunk: s + '\n' }).catch(() => {});
     let status: 'ok' | 'error' = 'ok';
     let failure: TurnFailure | null = null;
     let mediaSession: { token: string; close: () => void } | null = null;
+    let usage: (() => RunUsage | null) | null = null;
     try {
       // Critical disk space: do not start a CLI that would fail half-way (the hub pauses the agent until space is back).
       const disk = await this.diskProblem();
@@ -660,6 +667,7 @@ export class Runner {
         // Fresh every turn: approved knowledge and profile edits apply from the next run on.
         context: await this.api<AgentContextBundle>('GET', `/api/runner/projects/${projectId}/context/${encodeURIComponent(agentName)}`).catch(() => null),
       });
+      usage = () => inv.usage?.result() ?? null;
       this.gitIdentity = authorEnv(settings.git);
       setAuthor(settings.git.authorName, settings.git.authorEmail);
       this.log(`▶ ${agentName}@${p.name}: ${reasons.join('; ')}`);
@@ -698,7 +706,7 @@ export class Runner {
     } finally {
       mediaSession?.close();
       // Delivered even across a lost connection / hub restart, so the agent never stays "running".
-      await this.reliablePost(`/api/runner/runs/${run.id}/finish`, { status, requeue: hasMore(), failure });
+      await this.reliablePost(`/api/runner/runs/${run.id}/finish`, { status, requeue: hasMore(), failure, usage: usage?.() ?? null });
     }
   }
 
@@ -845,6 +853,7 @@ export class Runner {
 
       createInterface({ input: child.stdout }).on('line', (line) => {
         rawTail = (rawTail + line + '\n').slice(-4000);
+        inv.usage?.feed(line);
         const s = inv.summarize(line);
         if (s) buffer.push(s);
       });

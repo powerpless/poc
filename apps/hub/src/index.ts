@@ -22,7 +22,7 @@ import { ElevenLabs, ElevenLabsError } from '@agent-hub/shared/elevenlabs';
 import { fileURLToPath } from 'node:url';
 import { timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { ARTIFACT_TYPES, AUTONOMY_LEVELS, HUMAN, REPO_URL_RE, audioFormatInfo, type HubEvent } from '@agent-hub/shared';
+import { ARTIFACT_TYPES, AUTONOMY_LEVELS, HUMAN, REPO_URL_RE, audioFormatInfo, type HubEvent, sumUsage } from '@agent-hub/shared';
 import { buildAgentPrompt } from '@agent-hub/shared/prompt';
 import { openDb } from './db.ts';
 import { HubError, Store } from './store.ts';
@@ -378,6 +378,37 @@ app.register(async (api) => {
     return store.resetAgentSettings(p.id, p.name);
   });
 
+  /** One project: usage per agent and per workflow stage (all runs). */
+  api.get('/projects/:id/usage', async (req) => {
+    const pid = (req.params as any).id as string;
+    const runs = store.allRuns(pid);
+    const agents = store.listAgents(pid);
+    const wf = store.workflow.state(pid);
+    const byAgent = agents.map((a) => ({ agent: a.name, provider: a.provider, role: a.role, totals: sumUsage(runs.filter((r) => r.agent === a.name)) }));
+    const stages = [...(wf?.stages ?? []).map((s) => ({ id: s.id as string | null, name: `${s.index + 1}. ${s.name}` })), { id: null, name: 'вне этапов workflow' }];
+    const byStage = stages
+      .map((st) => ({
+        stage: st.name,
+        byProvider: Object.fromEntries((['claude', 'codex'] as const).map((prov) => [prov, sumUsage(runs.filter((r) => (r.stageId ?? null) === st.id && agents.find((a) => a.name === r.agent)?.provider === prov))])),
+      }))
+      .filter((x) => x.byProvider.claude.runs + x.byProvider.codex.runs > 0);
+    return { byAgent, byStage };
+  });
+
+  /** Token usage reported by the CLIs, per project and provider (providers are never mixed: different semantics). */
+  api.get('/usage/projects', async () =>
+    store.listProjects().map((p) => {
+      const runs = store.allRuns(p.id);
+      const byProvider = Object.fromEntries(
+        (['claude', 'codex'] as const).map((prov) => {
+          const agents = new Set(store.listAgents(p.id).filter((a) => a.provider === prov).map((a) => a.name));
+          return [prov, sumUsage(runs.filter((r) => agents.has(r.agent)))];
+        }),
+      );
+      return { projectId: p.id, name: p.name, runs: runs.length, byProvider };
+    }),
+  );
+
   /** The exact prompt the runner will build on the next turn (cwd and wake reason are placeholders). */
   api.get('/projects/:id/agents/:name/prompt', async (req) => {
     const p = req.params as any;
@@ -674,7 +705,16 @@ app.register(async (api) => {
   api.get('/runner/projects/:id/agents', async (req) => store.listAgentsWithTokens((req.params as any).id));
 
   api.post('/runner/runs', async (req) => {
-    const b = z.object({ projectId: z.string(), agent: z.string(), reason: z.string().default('') }).parse(req.body);
+    const b = z.object({ projectId: z.string(), agent: z.string(), reason: z.string().default(''), reasons: z.array(z.string()).max(200).optional() }).parse(req.body);
+    // Newer runners send the queued reasons as a list: redundant ones are dropped, an empty turn is not started.
+    if (b.reasons) {
+      const reasons = store.relevantWakeReasons(b.projectId, b.agent, b.reasons);
+      if (!reasons.length) {
+        store.skipQueuedTurn(b.projectId, b.agent, b.reasons);
+        return { run: null, reasons: [], skipped: true };
+      }
+      return { run: store.startRun(b.projectId, b.agent, reasons.join('; ')), reasons };
+    }
     return { run: store.startRun(b.projectId, b.agent, b.reason) };
   });
   api.post('/runner/runs/:id/log', async (req) => {
@@ -688,9 +728,22 @@ app.register(async (api) => {
         status: z.enum(['ok', 'error']),
         requeue: z.boolean().default(false),
         failure: z.object({ kind: z.enum(['cli_limit', 'cli_auth', 'model', 'network', 'disk', 'timeout', 'crash']), detail: z.string().max(1000).default(''), retryAfterSec: z.number().int().min(0).max(30 * 86400).optional() }).nullish(),
+        usage: z
+          .object({
+            provider: z.enum(['codex', 'claude']),
+            inputTokens: z.number().nonnegative().nullable(),
+            outputTokens: z.number().nonnegative().nullable(),
+            cacheCreationTokens: z.number().nonnegative().nullable(),
+            cacheReadTokens: z.number().nonnegative().nullable(),
+            requests: z.number().int().nonnegative().nullable(),
+            durationMs: z.number().nonnegative().nullable(),
+            costUsd: z.number().nonnegative().nullable(),
+            model: z.string().max(200).nullish(),
+          })
+          .nullish(),
       })
       .parse(req.body);
-    store.finishRun((req.params as any).id, b.status, b.requeue, b.failure ?? null);
+    store.finishRun((req.params as any).id, b.status, b.requeue, b.failure ?? null, (b.usage as any) ?? null);
     return { ok: true };
   });
   api.post('/runner/merge-result', async (req) => {
