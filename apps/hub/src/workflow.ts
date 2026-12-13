@@ -294,6 +294,36 @@ export class WorkflowEngine {
     return this.state(projectId)!;
   }
 
+  /**
+   * Owner: change the expected outputs of a stage that is not finished yet, in the run's frozen copy only (the
+   * template is edited separately). Nothing is reset: completed stages, tasks, artifacts, versions, approvals and
+   * runs stay; the stage keeps its status and attempt. The completion checks (review, required outputs, current
+   * versions) apply to the new list exactly as before. A stage waiting at its approval gate cannot be changed —
+   * the gate is bound to the result it shows.
+   */
+  editStageOutputs(stageId: string, outputs: string[]): WorkflowState {
+    const st = this.getStage(stageId);
+    if (['COMPLETED', 'CANCELLED'].includes(st.status)) throw new HubError(`stage "${st.name}" is ${st.status} — expected outputs can only be changed for unfinished stages`, 409);
+    if (st.status === 'WAITING_APPROVAL') throw new HubError(`stage "${st.name}" is waiting for the approval of its result — decide the gate (e.g. request changes) first`, 409);
+    const run = this.runOf(st);
+    const clean = outputs.map((o) => o.trim()).filter(Boolean);
+    const before = run.stages[st.index].outputs;
+    if (JSON.stringify(before) === JSON.stringify(clean)) return this.state(st.projectId)!;
+    const stages = run.stages.map((d, i) => (i === st.index ? { ...d, outputs: clean } : d));
+    this.db.prepare('UPDATE workflow_runs SET stages_snapshot = ?, updated_at = ? WHERE id = ?').run(JSON.stringify(stages), now(), run.id);
+    const fmt = (l: string[]) => (l.length ? l.map((x) => `  - ${x}`).join('\n') : '  (нет)');
+    this.store.postMessage(
+      st.projectId,
+      SYSTEM,
+      null,
+      `Владелец изменил ожидаемые выходы этапа «${st.name}» (${st.index + 1}/${run.stages.length}) активного workflow; workflow не перезапускался, шаблон не изменён.\nБыло:\n${fmt(before)}\nСтало:\n${fmt(clean)}`,
+      null,
+      false,
+    );
+    this.changed(st.projectId);
+    return this.state(st.projectId)!;
+  }
+
   /** Start a PENDING run: first stage RUNNING, project running, architect woken. */
   start(projectId: string): WorkflowState {
     const s = this.state(projectId);

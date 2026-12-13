@@ -55,6 +55,12 @@ export function registerWorkflowRoutes(api: FastifyInstance, store: Store) {
     return action === 'start' ? wf.start(p.id) : action === 'pause' ? wf.pause(p.id) : action === 'resume' ? wf.resume(p.id) : wf.cancel(p.id);
   });
 
+  // Owner only (admin API; no MCP tool): expected outputs of an unfinished stage of the running workflow.
+  api.put('/workflow/stages/:id/outputs', async (req) => {
+    const { outputs } = z.object({ outputs: z.array(z.string().max(500)).max(50) }).parse(req.body);
+    return wf.editStageOutputs((req.params as any).id, outputs);
+  });
+
   /** Approval gate decision: approve / request changes / reject, with comment and optional chosen variant. */
   api.post('/workflow/stages/:id/decision', async (req) => {
     const b = z

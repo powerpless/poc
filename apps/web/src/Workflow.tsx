@@ -256,7 +256,7 @@ function StageDetail({
           {def.acceptanceCriteria}
         </div>
       )}
-      {def.outputs.length > 0 && <div className="small muted">Ожидаемые выходы: {def.outputs.join('; ')}</div>}
+      <StageOutputs api={api} stage={stage} outputs={def.outputs} act={act} />
       <div className="small">
         <span className="muted">Задачи ({own.length}): </span>
         {own.length ? own.map((t) => `${t.title} [${t.status}]`).join(', ') : '—'}
@@ -637,5 +637,61 @@ function DragRow({ value, className, children }: { value: string; className: str
     >
       {children((e) => controls.start(e))}
     </Reorder.Item>
+  );
+}
+
+/**
+ * Expected outputs of a stage; the owner may change them for an unfinished stage of the running workflow (the
+ * run's copy only — the template stays as it is). Completion checks apply to the new list as usual.
+ */
+function StageOutputs({ api, stage, outputs, act }: { api: Api; stage: WorkflowStage; outputs: string[]; act: (fn: () => Promise<unknown>) => void }) {
+  const [editing, setEditing] = useState(false);
+  const [text, setText] = useState(outputs.join('\n'));
+  const editable = !['COMPLETED', 'CANCELLED', 'WAITING_APPROVAL'].includes(stage.status);
+  const save = async () => {
+    const next = text.split('\n').map((l) => l.trim()).filter(Boolean);
+    const ok = await ask(
+      `Изменить ожидаемые выходы этапа «${stage.name}»?
+
+Было:
+${outputs.join('\n') || '(нет)'}
+
+Станет:
+${next.join('\n') || '(нет)'}
+
+Workflow не перезапускается, принятые результаты и согласования сохраняются; ревью и проверки приёмки действуют как обычно. Шаблон для будущих выпусков меняется отдельно.`,
+      { title: 'Ожидаемые выходы этапа', confirmLabel: 'Изменить', danger: false },
+    );
+    if (!ok) return;
+    act(() => api.req('PUT', `/api/workflow/stages/${stage.id}/outputs`, { outputs: next }).then(() => setEditing(false)));
+  };
+  if (editing) {
+    return (
+      <div className="stage-outputs-edit">
+        <span className="small muted">Ожидаемые выходы — по одному на строку, «ТИП: путь»; * — любые символы, например OTHER: */versions/script-*/MANIFEST.sha256</span>
+        <textarea className="mono" rows={Math.max(3, text.split('\n').length + 1)} value={text} onChange={(e) => setText(e.target.value)} />
+        <div className="actions left">
+          <button className="primary small" onClick={save}>
+            Сохранить
+          </button>
+          <button className="ghost small" onClick={() => (setEditing(false), setText(outputs.join('\n')))}>
+            Отмена
+          </button>
+        </div>
+      </div>
+    );
+  }
+  return (
+    <div className="small muted">
+      Ожидаемые выходы: {outputs.length ? outputs.join('; ') : '—'}
+      {editable && (
+        <>
+          {' '}
+          <button className="fold-btn" onClick={() => (setText(outputs.join('\n')), setEditing(true))} title="Изменить ожидаемые выходы этого этапа в текущем workflow">
+            изменить
+          </button>
+        </>
+      )}
+    </div>
   );
 }
