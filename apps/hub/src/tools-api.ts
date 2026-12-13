@@ -38,6 +38,8 @@ const toolBody = z.object({
   roles: z.array(z.enum(['architect', 'executor'])).min(1).default(['executor']),
   enabled: z.boolean().default(true),
   paid: z.boolean().default(false),
+  // Owner-set (admin API): may run before the workflow starts; validated: never together with paid.
+  diagnostic: z.boolean().default(false),
   progress: z.enum(['none', 'ffmpeg', 'lines']).default('none'),
   stdoutTo: z.string().nullable().default(null),
 });

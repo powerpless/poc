@@ -44,6 +44,7 @@ export type ParamValues = Record<string, string | number | boolean>;
 /** Check a tool definition from the admin API. */
 export function validateToolDef(d: ToolDef): ToolDef {
   if (!TOOL_ID.test(d.id)) throw new HubError('tool id: lowercase letters, digits, "_" or "-" (2–61 chars)');
+  if (d.diagnostic && d.paid) throw new HubError('a paid tool cannot be diagnostic (diagnostic tools may run before the workflow starts)');
   if (d.adapter === 'process') {
     if (!d.command.trim()) throw new HubError('command is required');
     if (/\.(bat|cmd|ps1|vbs)$/i.test(d.command.trim())) throw new HubError('.bat/.cmd/.ps1/.vbs need a shell — point to the interpreter instead (e.g. node, python) and pass the script as an argument');
@@ -350,7 +351,11 @@ export class ToolEngine {
     let stageId: string | null = null;
     let stageAttempt: number | null = null;
     const wf = this.store.workflow.state(projectId);
-    if (wf && ['RUNNING', 'PAUSED', 'PENDING'].includes(wf.run.status)) {
+    // Diagnostic tools (owner-marked, never paid) may run before the workflow starts: no stage, no tasks, no
+    // registered outputs — the workflow state is not touched. Everything else still needs a started workflow.
+    const diagnosticBeforeStart = !!wf && wf.run.status === 'PENDING' && requestedBy !== HUMAN && !!tool.diagnostic && !tool.paid;
+    if (diagnosticBeforeStart && taskId) throw new HubError('a diagnostic run before the workflow starts belongs to no task — omit task_id', 409);
+    if (wf && !diagnosticBeforeStart && ['RUNNING', 'PAUSED', 'PENDING'].includes(wf.run.status)) {
       if (requestedBy !== HUMAN) stageId = this.store.workflow.stageForNewTask(projectId); // throws while waiting / paused
       else {
         const cur = wf.stages[wf.run.currentIndex];
@@ -366,14 +371,15 @@ export class ToolEngine {
     const same = this.db.prepare('SELECT * FROM tool_executions WHERE project_id = ? AND idem_key = ? ORDER BY queued_at DESC').all(projectId, idem).map(toExec);
     const active = same.find((e) => ACTIVE.includes(e.status));
     if (active) return { execution: active, duplicate: true };
-    const done = same.find((e) => e.status === 'COMPLETED' && !e.stale);
+    // A status check must reflect the current state: diagnostic runs never reuse an earlier result.
+    const done = tool.diagnostic ? undefined : same.find((e) => e.status === 'COMPLETED' && !e.stale);
     if (done && !input.rerun) return { execution: done, duplicate: true };
 
     const id = `tx_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
     // Paid operations: policy and daily limits from Settings, independent of the autonomy mode.
     const approvalReason = tool.paid ? this.paidApprovalReason(tool, params) : '';
     const needsApproval = !!approvalReason;
-    const register = input.registerOutputs ?? true;
+    const register = diagnosticBeforeStart ? false : (input.registerOutputs ?? true);
     this.db
       .prepare(
         `INSERT INTO tool_executions (id, project_id, tool_id, tool_snapshot, params, requested_by, task_id, stage_id, stage_attempt, idem_key, status, awaiting_approval, register_outputs, queued_at)
@@ -596,7 +602,9 @@ export class ToolEngine {
     this.store.postMessage(e.projectId, SYSTEM, to, summary, e.taskId, false);
     if (e.requestedBy !== HUMAN && !e.stale) {
       const p = this.store.getProject(e.projectId);
-      if (p.status === 'running') this.store.wake(e.projectId, e.requestedBy, `tool execution ${e.id} (${e.toolName}) finished: ${e.status} — see get_tool_execution`);
+      // A diagnostic run before the workflow starts has no stage: its own wake reason (allowed while the workflow is PENDING).
+      const prefix = e.tool.diagnostic && !e.stageId ? 'diagnostic tool execution' : 'tool execution';
+      if (p.status === 'running') this.store.wake(e.projectId, e.requestedBy, `${prefix} ${e.id} (${e.toolName}) finished: ${e.status} — see get_tool_execution`);
     }
   }
 }

@@ -292,6 +292,7 @@ function Registry({ api, refreshKey }: { api: Api; refreshKey: number }) {
               <span className="small muted">
                 {x.id} · <span className={`avail ${x.availability}`}>{AVAIL[x.availability]}</span>
                 {x.paid ? ' · платный' : ''}
+                {x.diagnostic ? ' · диагностический' : ''}
                 {x.resources.gpu ? ' · GPU' : x.resources.heavy ? ' · тяжёлый' : ''}
                 {x.builtin ? ' · встроенный' : ''}
               </span>
@@ -354,6 +355,7 @@ function ToolEditor({ initial, tool, isNew, onSave, onDelete }: { initial: Produ
     roles: initial.roles,
     enabled: initial.enabled,
     paid: initial.paid,
+    diagnostic: !!initial.diagnostic,
     progress: initial.progress,
     stdoutTo: initial.stdoutTo ?? '',
     cwd: initial.cwd,
@@ -376,6 +378,7 @@ function ToolEditor({ initial, tool, isNew, onSave, onDelete }: { initial: Produ
         roles: f.roles,
         enabled: f.enabled,
         paid: f.paid,
+        diagnostic: f.diagnostic && !f.paid,
       };
       if (process) Object.assign(d, { command: f.command, cwd: f.cwd, progress: f.progress, stdoutTo: f.stdoutTo || null, args: JSON.parse(f.args), params: JSON.parse(f.params), outputs: JSON.parse(f.outputs) });
       if (isNew) d.id = f.id;
@@ -440,7 +443,10 @@ function ToolEditor({ initial, tool, isNew, onSave, onDelete }: { initial: Produ
           <input type="checkbox" checked={f.heavy} onChange={(e) => setF({ ...f, heavy: e.target.checked })} /> ресурсоёмкий (CPU)
         </label>
         <label className="check small">
-          <input type="checkbox" checked={f.paid} disabled={!process} onChange={(e) => setF({ ...f, paid: e.target.checked })} /> платный
+          <input type="checkbox" checked={f.paid} disabled={!process} onChange={(e) => setF({ ...f, paid: e.target.checked, diagnostic: e.target.checked ? false : f.diagnostic })} /> платный
+        </label>
+        <label className="check small" title="Проверка состояния без изменений: агенты могут вызывать инструмент до запуска workflow. Такой вызов не относится к этапу и не регистрирует выходы. Платный инструмент диагностическим быть не может.">
+          <input type="checkbox" checked={f.diagnostic} disabled={!process || f.paid} onChange={(e) => setF({ ...f, diagnostic: e.target.checked })} /> диагностический (доступен до запуска workflow)
         </label>
       </div>
       {process ? (

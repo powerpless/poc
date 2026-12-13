@@ -349,7 +349,7 @@ export function buildMcpServer(store: Store, agent: Agent, services: McpServices
 
   // ------------------------------------------------------------ production tools
   const fmtTool = (t: ProductionTool) =>
-    `${t.id} — ${t.name}${t.paid ? ' [PAID]' : ''}${t.resources.gpu ? ' [GPU]' : t.resources.heavy ? ' [heavy]' : ''} · ${t.availability}` +
+    `${t.id} — ${t.name}${t.paid ? ' [PAID]' : ''}${t.diagnostic ? ' [diagnostic: also before the workflow starts]' : ''}${t.resources.gpu ? ' [GPU]' : t.resources.heavy ? ' [heavy]' : ''} · ${t.availability}` +
     (t.availability === 'unavailable' && t.availabilityDetail ? ` (${t.availabilityDetail})` : '');
   const fmtExec = (e: ToolExecution, log = '') =>
     [

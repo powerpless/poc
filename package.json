@@ -40,7 +40,8 @@
     "test:codex-sandbox": "tsx scripts/codex-sandbox-flow.ts",
     "test:architect-artifacts": "tsx scripts/architect-artifacts-flow.ts",
     "test:approval-policy": "tsx scripts/approval-policy-flow.ts",
-    "test:workflow-upgrade": "tsx scripts/workflow-upgrade-flow.ts"
+    "test:workflow-upgrade": "tsx scripts/workflow-upgrade-flow.ts",
+    "test:diagnostic-wildcard": "tsx scripts/diagnostic-wildcard-flow.ts"
   },
   "devDependencies": {
     "@types/node": "^26.6.11",

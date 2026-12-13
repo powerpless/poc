@@ -6,7 +6,7 @@
 import { spawn, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { Runner } from '../packages/runner/src/runner.ts';
 import { buildInvocation } from '../packages/runner/src/agents.ts';
 import { resolveCli } from '../packages/runner/src/cli-resolve.ts';
@@ -70,7 +70,7 @@ const artifactsOf = async (pid: string) => api('GET', `/api/projects/${pid}/arti
 
 const LONG = 'Итог этапа: подробное описание результата, достаточно длинное для проверки.';
 
-const runner = new Runner({ hubUrl: BASE, token: RUNNER_TOKEN, workspace: join(dir, 'ws'), log: () => {} });
+const runner = new Runner({ hubUrl: BASE, token: RUNNER_TOKEN, workspace: join(dir, 'ws'), log: () => {}, agentCommand: { command: process.execPath, args: [resolve('scripts/noop-agent.mjs')] } });
 try {
   await until(() => fetch(`${BASE}/api/health`).then((r) => r.ok), 'hub');
   await runner.start();
@@ -103,6 +103,7 @@ try {
   assert(r.isError && /only while the current workflow stage/.test(r.text), 'architect: refused while no architect-owned stage is in progress (workflow not started)');
 
   await api('POST', `${P}/workflow/start`);
+  await api('PATCH', `${P}`, { status: 'paused' }); // no agent turns: the test acts as the agents
   let brief = await stageOf(project.id, 'brief');
   assert(['RUNNING', 'IN_PROGRESS'].includes(brief.status) || brief.status !== 'PENDING', 'architect stage started');
 
@@ -207,6 +208,7 @@ try {
   const arch2 = team2.find((a: any) => a.role === 'architect').token;
   const exe2 = team2.find((a: any) => a.role === 'executor').token;
   await api('POST', `/api/projects/${p2.id}/workflow/start`);
+  await api('PATCH', `/api/projects/${p2.id}`, { status: 'paused' }); // no agent turns: the test acts as the agents
   writeFileSync(join(wd2, 'a.md'), 'A v1\n');
   await tool(arch2, 'register_artifact', { path: 'a.md', type: 'DOCUMENT' });
   r = await tool(arch2, 'complete_stage', { summary: 'A' });
@@ -251,6 +253,7 @@ try {
   const P3 = `/api/projects/${p3.id}`;
   const arch3 = (await api('GET', P3)).agents.find((a: any) => a.role === 'architect').name;
   await api('POST', `${P3}/workflow/start`);
+  await api('PATCH', `${P3}`, { status: 'paused' }); // no agent turns: the test acts as the agents
   await api('PATCH', P3, { status: 'running' });
   const turn = async (reason: string) => {
     const { run } = await api('POST', '/api/runner/runs', { projectId: p3.id, agent: arch3, reason });

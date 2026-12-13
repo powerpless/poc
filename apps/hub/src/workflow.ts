@@ -856,6 +856,8 @@ export class WorkflowEngine {
     const s = this.activeState(projectId);
     if (!s) return true;
     if (reason.startsWith('new message from human') || reason.startsWith('manual wake')) return true;
+    // The result of a diagnostic tool run made before the workflow started (it touches no stage).
+    if (s.run.status === 'PENDING' && reason.startsWith('diagnostic tool execution')) return true;
     if (s.run.status === 'PENDING' || s.run.status === 'PAUSED') return false;
     const cur = s.stages[s.run.currentIndex];
     if (!cur || !ACTIVE_STAGE.includes(cur.status)) return false;

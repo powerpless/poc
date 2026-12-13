@@ -4,7 +4,7 @@
 import { spawn } from 'node:child_process';
 import { mkdtempSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { Runner } from '../packages/runner/src/runner.ts';
 
 const PORT = 9600 + Math.floor(Math.random() * 100);
@@ -74,7 +74,7 @@ const V2_STAGES = [
   { key: 'script', name: 'Scriptwriting', inputStages: ['brief'], instructions: 'v2 script', outputs: ['SCRIPT: script/script.md'], acceptanceCriteria: 'v2 script criteria' },
 ];
 
-const runner = new Runner({ hubUrl: BASE, token: RUNNER_TOKEN, workspace: join(dir, 'ws'), log: () => {} });
+const runner = new Runner({ hubUrl: BASE, token: RUNNER_TOKEN, workspace: join(dir, 'ws'), log: () => {}, agentCommand: { command: process.execPath, args: [resolve('scripts/noop-agent.mjs')] } });
 try {
   await until(() => fetch(`${BASE}/api/health`).then((r) => r.ok), 'hub');
   await runner.start();
@@ -110,6 +110,7 @@ try {
 
   console.log('\n  conditions');
   await api('POST', `/api/projects/${B.id}/workflow/start`);
+  await api('PATCH', `/api/projects/${B.id}`, { status: 'paused' }); // no agent turns: the test acts as the agents
   const rB = await call('POST', `/api/projects/${B.id}/workflow/upgrade`);
   assert(rB.status === 409 && /only a workflow that has not been started/.test(rB.json.error ?? JSON.stringify(rB.json)), 'started workflow → refused (no migration of running workflows)');
   writeFileSync(join(C.wd, 'note.md'), 'x\n');
@@ -166,6 +167,7 @@ try {
 
   console.log('\n  the updated workflow runs normally');
   await api('POST', `/api/projects/${A.id}/workflow/start`);
+  await api('PATCH', `/api/projects/${A.id}`, { status: 'paused' }); // no agent turns: the test acts as the agents
   w = (await st(A.id)).workflow;
   assert(w.run.status === 'RUNNING' && w.stages[0].key === 'research' && w.stages[0].status !== 'PENDING', 'starts with the first stage of v2');
 

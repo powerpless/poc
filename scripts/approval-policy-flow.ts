@@ -88,7 +88,7 @@ const st = (pid: string) => api('GET', `/api/projects/${pid}`);
 const stageOf = async (pid: string, key: string) => (await st(pid)).workflow.stages.find((s: any) => s.key === key);
 const stageApprovals = async (pid: string) => (await st(pid)).approvals.filter((a: any) => a.kind === 'stage');
 
-const runner = new Runner({ hubUrl: BASE, token: RUNNER_TOKEN, workspace: join(dir, 'ws'), log: () => {} });
+const runner = new Runner({ hubUrl: BASE, token: RUNNER_TOKEN, workspace: join(dir, 'ws'), log: () => {}, agentCommand: { command: process.execPath, args: [resolve('scripts/noop-agent.mjs')] } });
 try {
   await until(() => fetch(`${BASE}/api/health`).then((r) => r.ok), 'hub');
   await runner.start();
@@ -139,6 +139,7 @@ try {
 
   console.log('\n  AUTOMATIC: closes the gate only after every stage rule');
   await api('POST', `/api/projects/${A.id}/workflow/start`);
+  await api('PATCH', `/api/projects/${A.id}`, { status: 'paused' }); // no agent turns: the test acts as the agents
   await tool(A.arch, 'create_task', { title: 'Brief', description: 'write doc/brief.md' });
   const tBrief = (await st(A.id)).tasks.find((t: any) => t.title === 'Brief');
   await tool(A.exe, 'claim_task', { taskId: tBrief.id });
@@ -185,6 +186,7 @@ try {
   const O = (await api('POST', '/api/projects', { name: 'Opt', kind: 'production', approvalPolicy: 'AUTOMATIC', workflowTemplateId: T2.id, goal: 'x' })).project;
   const oArch = (await api('GET', `/api/runner/projects/${O.id}/agents`)).find((a: any) => a.role === 'architect').token;
   await api('POST', `/api/projects/${O.id}/workflow/start`);
+  await api('PATCH', `/api/projects/${O.id}`, { status: 'paused' }); // no agent turns: the test acts as the agents
   r = await tool(oArch, 'complete_stage', { summary: 'варианты', result_text: 'Две концепции на выбор владельца, подробно.', options: [{ label: 'A' }, { label: 'B' }] });
   const oStage = await stageOf(O.id, 'c');
   assert(oStage.status === 'WAITING_APPROVAL' && (await stageApprovals(O.id))[0].status === 'pending', 'stage with options waits for the owner even under AUTOMATIC');
@@ -194,6 +196,7 @@ try {
   console.log('\n  MANUAL: unchanged — the owner decides');
   const M = await mk('Manual');
   await api('POST', `/api/projects/${M.id}/workflow/start`);
+  await api('PATCH', `/api/projects/${M.id}`, { status: 'paused' }); // no agent turns: the test acts as the agents
   await produce(M, 'Brief', 'doc/brief.md', '# Manual brief\n');
   r = await tool(M.arch, 'complete_stage', { summary: 'бриф' });
   let mStage = await stageOf(M.id, 'brief');
@@ -239,6 +242,7 @@ try {
   await api('PUT', '/api/settings/limits', { ...limitsBefore, paidApproval: 'always' });
   const A2 = await mk('Auto paid', 'AUTOMATIC', 'bypass');
   await api('POST', `/api/projects/${A2.id}/workflow/start`);
+  await api('PATCH', `/api/projects/${A2.id}`, { status: 'paused' }); // no agent turns: the test acts as the agents
   r = await tool(A2.exe, 'run_production_tool', { tool_id: 'mock_paid', params: { output: 'out/x.txt' } });
   const paidGate = (await st(A2.id)).approvals.find((a: any) => a.kind === 'tool');
   assert(paidGate && paidGate.status === 'pending' && paidGate.automatic === false, 'AUTOMATIC + bypass: a paid operation still waits for the owner under the "always" policy');

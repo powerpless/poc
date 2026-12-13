@@ -952,6 +952,11 @@ export interface ProductionTool {
   enabled: boolean;
   /** Paid external operation: needs the related service enabled; in manual mode every run needs approval. */
   paid: boolean;
+  /**
+   * Diagnostic (read-only status checks): agents may run it before the project's workflow is started. Off by
+   * default; never together with paid. Such a run belongs to no stage and registers no outputs.
+   */
+  diagnostic?: boolean;
   /** 'ffmpeg': parse "-progress pipe:1" against the input duration; 'lines': "PROGRESS 0.42" / "PROGRESS 42%". */
   progress: 'none' | 'ffmpeg' | 'lines';
   /** output_path param that receives stdout (e.g. ffprobe JSON). */
